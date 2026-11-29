@@ -88,7 +88,9 @@ class HardNegativeSampleSerializer(serializers.ModelSerializer):
         ]
 
 class ImageCaptureSerializer(serializers.ModelSerializer):
+    flight_id = serializers.IntegerField(source='flight.id', read_only=True)
     flight_title = serializers.CharField(source='flight.title', read_only=True)
+    flight_start_time = serializers.DateTimeField(source='flight.start_time', read_only=True)
     survey_mission_id = serializers.UUIDField(source='flight.survey_mission_id', read_only=True)
     farm_id = serializers.UUIDField(source='flight.farm_id', read_only=True)
     farm_name = serializers.CharField(source='flight.farm_name', read_only=True)
@@ -98,7 +100,8 @@ class ImageCaptureSerializer(serializers.ModelSerializer):
     class Meta:
         model = ImageCapture
         fields = [
-            'id', 'flight', 'flight_title', 'survey_mission_id', 'farm_id', 'farm_name',
+            'id', 'flight', 'flight_id', 'flight_title', 'flight_start_time',
+            'survey_mission_id', 'farm_id', 'farm_name',
             'timestamp', 'latitude', 'longitude', 'altitude', 'file', 'edge_result', 'cloud_result',
         ]
 

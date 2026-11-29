@@ -1089,4 +1089,53 @@ class HardNegativeFlywheelTests(TestCase):
             if capture.file and getattr(capture.file, "name", None):
                 capture.file.delete(save=False)
 
+    def test_image_list_flight_metadata_and_flight_id_filter(self):
+        import io
+        from PIL import Image
+        from django.core.files.base import ContentFile
+        from rest_framework.test import APIClient
+        from core.models import DroneFlight, ImageCapture
+
+        flight_a = DroneFlight.objects.create(title="Mission Alpha", farm_name="Plot A1")
+        flight_b = DroneFlight.objects.create(title="Mission Beta", farm_name="Plot B2")
+
+        img_buf = io.BytesIO()
+        Image.new("RGB", (32, 32), color=(40, 120, 40)).save(img_buf, "JPEG")
+        jpg = img_buf.getvalue()
+
+        cap_a = ImageCapture.objects.create(
+            flight=flight_a,
+            latitude=14.1,
+            longitude=121.1,
+            file=ContentFile(jpg, name="alpha_1.jpg"),
+        )
+        cap_b = ImageCapture.objects.create(
+            flight=flight_b,
+            latitude=14.2,
+            longitude=121.2,
+            file=ContentFile(jpg, name="beta_1.jpg"),
+        )
+        try:
+            client = APIClient()
+            all_resp = client.get("/api/images/")
+            self.assertEqual(all_resp.status_code, 200)
+            by_id = {row["id"]: row for row in all_resp.json()}
+            self.assertIn(cap_a.id, by_id)
+            row_a = by_id[cap_a.id]
+            self.assertEqual(row_a["flight"], flight_a.id)
+            self.assertEqual(row_a["flight_id"], flight_a.id)
+            self.assertEqual(row_a["flight_title"], "Mission Alpha")
+            self.assertEqual(row_a["farm_name"], "Plot A1")
+            self.assertTrue(bool(row_a.get("flight_start_time")))
+
+            filtered_resp = client.get(f"/api/images/?flight_id={flight_b.id}")
+            self.assertEqual(filtered_resp.status_code, 200)
+            filtered = filtered_resp.json()
+            self.assertEqual([r["id"] for r in filtered], [cap_b.id])
+            self.assertEqual(filtered[0]["flight_title"], "Mission Beta")
+        finally:
+            for c in (cap_a, cap_b):
+                if c.file and getattr(c.file, "name", None):
+                    c.file.delete(save=False)
+
 
