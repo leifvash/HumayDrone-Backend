@@ -4,7 +4,17 @@ import threading
 import cv2
 import numpy as np
 import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
+
+from .models.resnet import RESNET_4_CLASSES, RESNET_2_CLASSES, load_resnet_from_checkpoint
+from .models.unet import UNET_3_CLASSES, load_unet_from_checkpoint
+from .sahi_slicer import (
+    SahiTFLiteSlicer,
+    get_sahi_conf_threshold,
+    get_sahi_max_stage2_boxes,
+    get_sahi_overlap_ratio,
+    get_sahi_tile_size,
+)
 
 
 def _get_now():
@@ -17,15 +27,18 @@ def _get_now():
 
 class CloudInferencePipeline:
     """
-    Cloud Inference Engine coordinating:
-    1. YOLOv8 (yolov8n_rice.tflite / Ultralytics) - High-resolution anomaly/discoloration detection
-    2. U-Net (RiceCanopyUNet) + OpenCV HSV - Pixel-level canopy discoloration segmentation & percentage scoring
-    3. ResNet-50 (RiceDiscolorationResNet50) - Binary deep verification (Healthy vs Bacterial Leaf Blight)
-    4. Expert Decision Rules - Prescribing chemical/cultural countermeasures
+    Cloud Inference Engine coordinating the strict 3-stage Sequential Cascade:
+    1. Stage 1 — YOLOv8 + Native SAHI (`SahiTFLiteSlicer`): High-recall BLB localization
+    2. Stage 2 — ResNet-50 (4-Class Filter or Legacy 2/3-Class): Full-res crop false-positive filter
+    3. Stage 3 — ResNet-34 U-Net (3-Class or Legacy 1-Channel): Crop segmentation + np.uint8 severity canvas
+    Plus graceful fallback for legacy/edge-only paths and expert treatment recommendations.
     """
 
     DISEASE_CLASSES = ["Healthy", "Bacterial Leaf Blight"]
     ACTIVE_DISEASE_CLASSES = ("Bacterial Leaf Blight",)
+    RESNET_4_CLASSES = RESNET_4_CLASSES
+    UNET_3_CLASSES = UNET_3_CLASSES
+    MAX_CASCADE_BOXES = 20
 
     RECOMMENDATIONS = {
         "Bacterial Leaf Blight": (
@@ -74,9 +87,11 @@ class CloudInferencePipeline:
 
         self.yolo_model = None
         self.yolo_tflite_detector = None
+        self.sahi_slicer = None
         self.unet_model = None
         self.resnet_model = None
         self._resnet_num_classes = len(self.DISEASE_CLASSES)
+        self._unet_out_channels = 1
         self._infer_lock = threading.Lock()
         self.device = None
         self.is_real_models_loaded = False
@@ -148,6 +163,7 @@ class CloudInferencePipeline:
         self,
         rgb: np.ndarray,
         roi_boxes: List[List[float]],
+        rois_are_neural: bool = True,
     ) -> tuple:
         """
         Runs batched ResNet-50 verification over the full image plus up to 6 lesion ROI crops.
@@ -204,7 +220,9 @@ class CloudInferencePipeline:
         full_probs = active_probs[0]
         if active_probs.shape[0] > 1:
             roi_probs = np.mean(active_probs[1:], axis=0)
-            blended = 0.40 * full_probs + 0.60 * roi_probs
+            # Only let ROI crops outweigh the full frame when backed by YOLO/Edge neural boxes
+            full_w = 0.40 if rois_are_neural else 0.65
+            blended = full_w * full_probs + (1.0 - full_w) * roi_probs
             blended = blended / np.clip(blended.sum(), 1e-6, None)
             probs = blended.astype(np.float32)
         else:
@@ -453,17 +471,404 @@ class CloudInferencePipeline:
             )
         return results
 
+    @staticmethod
+    def _to_pixel_box(img_h: int, img_w: int, box: Any) -> Optional[List[float]]:
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            return None
+        try:
+            vals = [float(v) for v in box]
+        except (ValueError, TypeError):
+            return None
+        if max(abs(v) for v in vals) <= 1.0 and img_w > 1 and img_h > 1:
+            vals = [vals[0] * img_w, vals[1] * img_h, vals[2] * img_w, vals[3] * img_h]
+        x1 = max(0.0, min(float(img_w), vals[0]))
+        y1 = max(0.0, min(float(img_h), vals[1]))
+        x2 = max(0.0, min(float(img_w), vals[2]))
+        y2 = max(0.0, min(float(img_h), vals[3]))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return [x1, y1, x2, y2]
+
+    @staticmethod
+    def _to_norm_box(img_h: int, img_w: int, px_box: List[float]) -> List[float]:
+        w_denom = max(1.0, float(img_w))
+        h_denom = max(1.0, float(img_h))
+        return [
+            round(max(0.0, min(1.0, float(px_box[0]) / w_denom)), 4),
+            round(max(0.0, min(1.0, float(px_box[1]) / h_denom)), 4),
+            round(max(0.0, min(1.0, float(px_box[2]) / w_denom)), 4),
+            round(max(0.0, min(1.0, float(px_box[3]) / h_denom)), 4),
+        ]
+
+    @classmethod
+    def _crop_box_padded(
+        cls,
+        img_h: int,
+        img_w: int,
+        box: Any,
+        pad_ratio: float = 0.15,
+        min_size: int = 16,
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """Computes clamped full-resolution crop bounds with padding around a detection box."""
+        if img_h < min_size or img_w < min_size:
+            return None
+        px = cls._to_pixel_box(img_h, img_w, box)
+        if px is None:
+            return None
+        x1, y1, x2, y2 = px
+        bw, bh = x2 - x1, y2 - y1
+        pad_x, pad_y = bw * pad_ratio, bh * pad_ratio
+        cx1 = max(0, int(round(x1 - pad_x)))
+        cy1 = max(0, int(round(y1 - pad_y)))
+        cx2 = min(img_w, int(round(x2 + pad_x)))
+        cy2 = min(img_h, int(round(y2 + pad_y)))
+
+        if cx2 - cx1 < min_size:
+            mid_x = (cx1 + cx2) // 2
+            cx1 = max(0, mid_x - min_size // 2)
+            cx2 = min(img_w, cx1 + min_size)
+            cx1 = max(0, cx2 - min_size)
+        if cy2 - cy1 < min_size:
+            mid_y = (cy1 + cy2) // 2
+            cy1 = max(0, mid_y - min_size // 2)
+            cy2 = min(img_h, cy1 + min_size)
+            cy1 = max(0, cy2 - min_size)
+
+        if cx2 - cx1 < min_size or cy2 - cy1 < min_size:
+            return None
+        return cx1, cy1, cx2, cy2
+
+    def _filter_crops_with_resnet(
+        self,
+        rgb: np.ndarray,
+        candidate_detections: List[Dict[str, Any]],
+        max_boxes: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Stage 2 ResNet Crop Verifier:
+        Evaluates up to top-N highest-confidence Stage-1 boxes (default 20) from full-resolution RGB.
+        Supports both 4-class filtering (BLB, Healthy_Canopy, Dead_Lower_Leaves, Glare_Water_Soil)
+        and legacy 2-class / 3-class checkpoints.
+        """
+        import torch
+
+        h, w = rgb.shape[:2]
+        cap = max(1, int(max_boxes)) if max_boxes is not None else get_sahi_max_stage2_boxes()
+        sorted_cands = sorted(
+            [d for d in (candidate_detections or []) if isinstance(d, dict)],
+            key=lambda d: float(d.get("confidence", 0.0)),
+            reverse=True,
+        )
+        dropped_by_cap = max(0, len(sorted_cands) - cap)
+        capped_cands = sorted_cands[:cap]
+
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+        valid_items = []
+        crop_tensors = []
+        for det in capped_cands:
+            px_box = self._to_pixel_box(h, w, det.get("box"))
+            crop_bounds = self._crop_box_padded(h, w, px_box, pad_ratio=0.15, min_size=16) if px_box else None
+            if px_box is None or crop_bounds is None:
+                continue
+            cx1, cy1, cx2, cy2 = crop_bounds
+            resized = cv2.resize(rgb[cy1:cy2, cx1:cx2], (224, 224), interpolation=cv2.INTER_LINEAR)
+            norm = (resized.astype(np.float32) / 255.0 - mean) / std
+            crop_tensors.append(np.transpose(norm, (2, 0, 1)))
+            valid_items.append((det, px_box))
+
+        ckpt_classes = (
+            int(getattr(self.resnet_model, "num_classes", self._resnet_num_classes))
+            if self.resnet_model is not None
+            else 0
+        )
+
+        if not valid_items:
+            return {
+                "confirmed_detections": [],
+                "rejected_crops": [],
+                "evaluated_count": 0,
+                "dropped_by_cap_count": dropped_by_cap,
+                "binary_probs": np.array([1.0, 0.0], dtype=np.float32),
+                "four_class_probs": None,
+                "is_four_class": ckpt_classes == 4,
+                "resnet_num_classes": ckpt_classes,
+            }
+
+        confirmed_detections: List[Dict[str, Any]] = []
+        rejected_crops: List[Dict[str, Any]] = []
+
+        if self.resnet_model is None:
+            for det, px_box in valid_items:
+                yolo_conf = float(det.get("confidence", 0.5))
+                norm_box = self._to_norm_box(h, w, px_box)
+                confirmed_detections.append(
+                    {
+                        "class_index": 1,
+                        "label": "Bacterial Leaf Blight",
+                        "confidence": round(yolo_conf, 4),
+                        "box": [round(v, 2) for v in px_box],
+                        "norm_box": norm_box,
+                        "resnet_class": "BLB",
+                        "resnet_confidence": round(yolo_conf, 4),
+                        "blb_probability": round(yolo_conf, 4),
+                    }
+                )
+            mean_blb = float(np.mean([d["blb_probability"] for d in confirmed_detections]))
+            return {
+                "confirmed_detections": confirmed_detections,
+                "rejected_crops": [],
+                "evaluated_count": len(valid_items),
+                "dropped_by_cap_count": dropped_by_cap,
+                "binary_probs": np.array([max(0.0, 1.0 - mean_blb), min(1.0, mean_blb)], dtype=np.float32),
+                "four_class_probs": None,
+                "is_four_class": False,
+                "resnet_num_classes": 0,
+            }
+
+        batch_arr = np.ascontiguousarray(np.stack(crop_tensors, axis=0), dtype=np.float32)
+        device = self.device or torch.device("cpu")
+        batch_tensor = torch.from_numpy(batch_arr).to(device)
+        with torch.inference_mode():
+            logits = self.resnet_model(batch_tensor)
+            raw_probs = torch.softmax(logits, dim=1).detach().cpu().numpy()
+
+        num_out_cols = int(raw_probs.shape[1])
+        is_four_class = num_out_cols == 4
+        if num_out_cols != ckpt_classes:
+            ckpt_classes = num_out_cols
+
+        eval_binary: List[List[float]] = []
+        conf_binary: List[List[float]] = []
+        eval_4class: List[np.ndarray] = []
+        conf_4class: List[np.ndarray] = []
+
+        for idx, (det, px_box) in enumerate(valid_items):
+            probs = raw_probs[idx]
+            yolo_conf = float(det.get("confidence", 0.0))
+            rounded_box = [round(v, 2) for v in px_box]
+            norm_box = self._to_norm_box(h, w, px_box)
+
+            if is_four_class:
+                pred_idx = int(np.argmax(probs))
+                pred_cls = self.RESNET_4_CLASSES[pred_idx]
+                blb_prob = float(probs[0])
+                healthy_equiv = max(0.0, 1.0 - blb_prob)
+                probs_4_dict = {
+                    cls_name: round(float(probs[i]), 4)
+                    for i, cls_name in enumerate(self.RESNET_4_CLASSES)
+                }
+                eval_4class.append(probs[:4])
+                eval_binary.append([healthy_equiv, blb_prob])
+
+                if pred_cls == "BLB":
+                    conf_4class.append(probs[:4])
+                    conf_binary.append([healthy_equiv, blb_prob])
+                    confirmed_detections.append(
+                        {
+                            "class_index": 1,
+                            "label": "Bacterial Leaf Blight",
+                            "confidence": round(yolo_conf, 4),
+                            "box": rounded_box,
+                            "norm_box": norm_box,
+                            "resnet_class": "BLB",
+                            "resnet_confidence": round(blb_prob, 4),
+                            "blb_probability": round(blb_prob, 4),
+                            "resnet_4class_probs": probs_4_dict,
+                        }
+                    )
+                else:
+                    rejected_crops.append(
+                        {
+                            "box": rounded_box,
+                            "norm_box": norm_box,
+                            "yolo_confidence": round(yolo_conf, 4),
+                            "resnet_class": pred_cls,
+                            "resnet_confidence": round(float(probs[pred_idx]), 4),
+                            "blb_probability": round(blb_prob, 4),
+                            "resnet_4class_probs": probs_4_dict,
+                        }
+                    )
+            else:
+                pair = probs[:2] if len(probs) >= 2 else np.array([1.0 - float(probs[0]), float(probs[0])])
+                pair_sum = max(1e-6, float(np.sum(pair)))
+                healthy_prob = float(pair[0] / pair_sum)
+                blb_prob = float(pair[1] / pair_sum)
+                eval_binary.append([healthy_prob, blb_prob])
+
+                if blb_prob >= 0.5:
+                    conf_binary.append([healthy_prob, blb_prob])
+                    confirmed_detections.append(
+                        {
+                            "class_index": 1,
+                            "label": "Bacterial Leaf Blight",
+                            "confidence": round(yolo_conf, 4),
+                            "box": rounded_box,
+                            "norm_box": norm_box,
+                            "resnet_class": "BLB",
+                            "resnet_confidence": round(blb_prob, 4),
+                            "blb_probability": round(blb_prob, 4),
+                        }
+                    )
+                else:
+                    rejected_crops.append(
+                        {
+                            "box": rounded_box,
+                            "norm_box": norm_box,
+                            "yolo_confidence": round(yolo_conf, 4),
+                            "resnet_class": "Healthy_Canopy",
+                            "resnet_confidence": round(healthy_prob, 4),
+                            "blb_probability": round(blb_prob, 4),
+                        }
+                    )
+
+        src_bin = conf_binary if conf_binary else eval_binary
+        mean_bin = np.mean(np.array(src_bin, dtype=np.float32), axis=0)
+        mean_bin = mean_bin / max(1e-6, float(np.sum(mean_bin)))
+
+        four_class_summary = None
+        if is_four_class and eval_4class:
+            src_4 = conf_4class if conf_4class else eval_4class
+            mean_4 = np.mean(np.array(src_4, dtype=np.float32), axis=0)
+            four_class_summary = {
+                cls_name: round(float(mean_4[i]), 4)
+                for i, cls_name in enumerate(self.RESNET_4_CLASSES)
+            }
+
+        return {
+            "confirmed_detections": confirmed_detections,
+            "rejected_crops": rejected_crops,
+            "evaluated_count": len(valid_items),
+            "dropped_by_cap_count": dropped_by_cap,
+            "binary_probs": mean_bin.astype(np.float32),
+            "four_class_probs": four_class_summary,
+            "is_four_class": is_four_class,
+            "resnet_num_classes": ckpt_classes,
+        }
+
+    def _segment_confirmed_crops_unet(
+        self,
+        img_bgr: np.ndarray,
+        rgb: np.ndarray,
+        confirmed_detections: List[Dict[str, Any]],
+        max_boxes: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Stage 3 U-Net Crop Severity Scorer:
+        Segments only Stage-2 confirmed BLB crops and composites predictions onto a
+        memory-bounded `np.uint8` full-resolution canvas (`0: Background`, `1: Healthy Green Leaf`, `2: BLB Lesion`)
+        to prevent double-counting overlapping boxes.
+        Computes severity strictly as `BLB_pixels / (Healthy_Leaf_pixels + BLB_pixels) * 100`.
+        """
+        import torch
+
+        height, width = img_bgr.shape[:2]
+        label_canvas = np.zeros((height, width), dtype=np.uint8)
+        cap = max(1, int(max_boxes)) if max_boxes is not None else get_sahi_max_stage2_boxes()
+        unet_out_ch = (
+            int(getattr(self.unet_model, "out_channels", self._unet_out_channels))
+            if self.unet_model is not None
+            else 0
+        )
+
+        if not confirmed_detections:
+            return {
+                "label_canvas": label_canvas,
+                "blb_pixels": 0,
+                "healthy_leaf_pixels": 0,
+                "severity_score": 0.0,
+                "unet_mean_activation": 0.0,
+                "crops_segmented": 0,
+                "is_three_class": unet_out_ch >= 3,
+            }
+
+        device = self.device or torch.device("cpu")
+        unet_size = int(getattr(self.unet_model, "recommended_input_size", 256)) if self.unet_model else 256
+        blb_means: List[float] = []
+        crops_segmented = 0
+        detected_three_class = unet_out_ch >= 3
+
+        for det in confirmed_detections[:cap]:
+            bounds = self._crop_box_padded(height, width, det.get("box"), pad_ratio=0.15, min_size=16)
+            if bounds is None:
+                continue
+            cx1, cy1, cx2, cy2 = bounds
+            cw, ch = cx2 - cx1, cy2 - cy1
+            crop_rgb = rgb[cy1:cy2, cx1:cx2]
+            crop_bgr = img_bgr[cy1:cy2, cx1:cx2]
+
+            if self.unet_model is not None:
+                resized = cv2.resize(crop_rgb, (unet_size, unet_size), interpolation=cv2.INTER_LINEAR)
+                inp = np.transpose(resized.astype(np.float32) / 255.0, (2, 0, 1))
+                tensor = torch.from_numpy(np.ascontiguousarray(inp)).unsqueeze(0).to(device)
+                with torch.inference_mode():
+                    unet_out = self.unet_model(tensor)
+
+                if int(unet_out.shape[1]) >= 3:
+                    detected_three_class = True
+                    probs_raw = unet_out[0, :3].detach().cpu().numpy()
+                    # Ensure valid probability range even if a mock model returns raw logits
+                    if float(probs_raw.min()) < 0.0 or abs(float(probs_raw.sum(axis=0).mean()) - 1.0) > 1e-2:
+                        probs_3 = torch.softmax(unet_out[0, :3], dim=0).detach().cpu().numpy()
+                    else:
+                        probs_3 = probs_raw
+                    crop_cls_small = np.argmax(probs_3, axis=0).astype(np.uint8)
+                    crop_cls = cv2.resize(crop_cls_small, (cw, ch), interpolation=cv2.INTER_NEAREST).astype(np.uint8)
+                    blb_means.append(float(np.mean(probs_3[2])))
+                else:
+                    prob_small = unet_out[0, 0].detach().cpu().numpy()
+                    prob_crop = cv2.resize(prob_small, (cw, ch), interpolation=cv2.INTER_LINEAR)
+                    hsv = self._compute_hsv_masks(crop_bgr)
+                    bright_white = hsv["white_mask"] & (hsv["V"] >= 220) & (hsv["S"] <= 35)
+                    excluded = hsv["soil_mask"] | hsv["glare_mask"] | bright_white
+                    crop_blb = (
+                        ((prob_crop >= 0.5) & (hsv["V"] >= 30) & (~hsv["green_mask"]))
+                        | hsv["yellow_brown_mask"]
+                    ) & (~excluded)
+                    crop_healthy = hsv["green_mask"] & (~crop_blb)
+                    crop_cls = np.zeros((ch, cw), dtype=np.uint8)
+                    crop_cls[crop_healthy] = 1
+                    crop_cls[crop_blb] = 2
+                    blb_means.append(float(np.mean(prob_crop)))
+            else:
+                hsv = self._compute_hsv_masks(crop_bgr)
+                crop_cls = np.zeros((ch, cw), dtype=np.uint8)
+                crop_cls[hsv["green_mask"]] = 1
+                crop_cls[hsv["yellow_brown_mask"]] = 2
+                blb_means.append(float(np.mean(crop_cls == 2)))
+
+            # Max-priority merge keeps BLB (2) over Healthy (1) over Background (0) without float arrays
+            label_canvas[cy1:cy2, cx1:cx2] = np.maximum(label_canvas[cy1:cy2, cx1:cx2], crop_cls)
+            crops_segmented += 1
+
+        blb_pixels = int(np.count_nonzero(label_canvas == 2))
+        healthy_leaf_pixels = int(np.count_nonzero(label_canvas == 1))
+        denom = healthy_leaf_pixels + blb_pixels
+        severity_score = round(min(100.0, (blb_pixels / denom) * 100.0), 2) if denom > 0 else 0.0
+
+        return {
+            "label_canvas": label_canvas,
+            "blb_pixels": blb_pixels,
+            "healthy_leaf_pixels": healthy_leaf_pixels,
+            "severity_score": severity_score,
+            "unet_mean_activation": float(np.mean(blb_means)) if blb_means else 0.0,
+            "crops_segmented": crops_segmented,
+            "is_three_class": detected_three_class,
+        }
+
     def _load_models_if_available(self):
         """
-        Dynamically loads TFLite YOLOv8 (`yolov8n_rice.tflite`) and PyTorch (`RiceCanopyUNet`,
-        `RiceDiscolorationResNet50`) models when weight checkpoints exist on disk.
+        Dynamically loads TFLite YOLOv8 (`yolov8n_rice.tflite`), native SAHI slicer,
+        and PyTorch U-Net (`PretrainedResNet34UNet` / `RiceCanopyUNet`) + ResNet-50 models.
         """
         self.yolo_model = None
         self.yolo_tflite_detector = None
+        self.sahi_slicer = None
         self.unet_model = None
         self.resnet_model = None
 
-        # 1. Load TFLite YOLOv8 detector (yolov8n_rice.tflite)
+        # 1. Load TFLite YOLOv8 detector (yolov8n_rice.tflite) + SAHI slicer
         tflite_candidate = (
             self.yolo_weights
             if (self.yolo_weights and self.yolo_weights.lower().endswith(".tflite"))
@@ -474,8 +879,10 @@ class CloudInferencePipeline:
                 from .models.yolo_tflite import YoloV8TFLiteDetector
                 self.yolo_tflite_detector = YoloV8TFLiteDetector(model_path=tflite_candidate)
                 self.yolo_model = self.yolo_tflite_detector
+                self.sahi_slicer = SahiTFLiteSlicer(self.yolo_tflite_detector)
             except Exception:
                 self.yolo_tflite_detector = None
+                self.sahi_slicer = None
 
         # Optional Ultralytics .pt model support if explicitly provided
         if (
@@ -490,7 +897,7 @@ class CloudInferencePipeline:
             except Exception:
                 self.yolo_model = None
 
-        # 2. Load PyTorch U-Net and ResNet-50 checkpoints
+        # 2. Load PyTorch U-Net and ResNet-50 checkpoints (backward compatible with legacy & FP16)
         has_unet = bool(self.unet_weights and os.path.exists(self.unet_weights))
         has_resnet = bool(self.resnet_weights and os.path.exists(self.resnet_weights))
 
@@ -502,46 +909,20 @@ class CloudInferencePipeline:
                     torch.set_num_interop_threads(1)
                 except Exception:
                     pass
-                from .models.unet import RiceCanopyUNet
-                from .models.resnet import RiceDiscolorationResNet50
 
                 self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
                 if has_unet:
-                    unet = RiceCanopyUNet()
-                    try:
-                        state_dict = torch.load(
-                            self.unet_weights, map_location=self.device, weights_only=True
-                        )
-                    except TypeError:
-                        state_dict = torch.load(self.unet_weights, map_location=self.device)
-                    unet.load_state_dict(state_dict)
-                    self.unet_model = unet.to(self.device).eval()
+                    self.unet_model = load_unet_from_checkpoint(
+                        self.unet_weights, device=self.device
+                    )
+                    self._unet_out_channels = int(getattr(self.unet_model, "out_channels", 1))
 
                 if has_resnet:
-                    try:
-                        state_dict = torch.load(
-                            self.resnet_weights, map_location=self.device, weights_only=True
-                        )
-                    except TypeError:
-                        state_dict = torch.load(self.resnet_weights, map_location=self.device)
-                    fc_key = next(
-                        (
-                            k
-                            for k in state_dict.keys()
-                            if k.endswith("fc.1.weight") or k.endswith("fc.weight")
-                        ),
-                        None,
+                    self.resnet_model = load_resnet_from_checkpoint(
+                        self.resnet_weights, device=self.device
                     )
-                    ckpt_classes = (
-                        int(state_dict[fc_key].shape[0])
-                        if fc_key is not None
-                        else len(self.DISEASE_CLASSES)
-                    )
-                    resnet = RiceDiscolorationResNet50(num_classes=ckpt_classes, pretrained=False)
-                    resnet.load_state_dict(state_dict)
-                    self._resnet_num_classes = ckpt_classes
-                    self.resnet_model = resnet.to(self.device).eval()
+                    self._resnet_num_classes = int(getattr(self.resnet_model, "num_classes", 2))
             except Exception:
                 self.unet_model = None
                 self.resnet_model = None
@@ -585,16 +966,31 @@ class CloudInferencePipeline:
         else:
             return self._run_pixel_canopy_analysis(image_path, edge_detections)
 
+    def _build_normalized_boxes(
+        self,
+        detections: List[Dict[str, Any]],
+        width: int,
+        height: int,
+    ) -> List[List[float]]:
+        normalized_boxes: List[List[float]] = []
+        for det in detections:
+            if isinstance(det.get("norm_box"), list) and len(det["norm_box"]) == 4:
+                normalized_boxes.append(det["norm_box"])
+            elif isinstance(det.get("box"), list) and len(det["box"]) == 4:
+                px = self._to_pixel_box(height, width, det["box"])
+                if px is not None:
+                    normalized_boxes.append(self._to_norm_box(height, width, px))
+        return normalized_boxes
+
     def _run_real_models(self, image_path: str, edge_detections: List[Dict] = None) -> Dict[str, Any]:
         """
-        Executes real neural network inference end-to-end:
-        1. `yolov8n_rice.tflite` bounding-box & class inference (640x640 RGB normalized, NMS)
-        2. `RiceCanopyUNet` forward pass (256x256 tensor) + OpenCV HSV hybrid mask refinement
-        3. `RiceDiscolorationResNet50` forward pass (224x224 ImageNet-normalized tensor) + softmax
-        4. Multi-model decision fusion & visual segmentation mask generation
+        Strict Sequential Cascade Orchestrator:
+        1. Stage 1 — YOLOv8 + Native SAHI (`SahiTFLiteSlicer`) at low threshold (`SAHI_CONF_THRESHOLD=0.22`)
+        2. Stage 2 — Full-res crop filtering via 4-class ResNet-50 (or legacy 2/3-class projection), capped to top 20
+        3. Stage 3 — U-Net (3-class ResNet-34 or legacy 1-channel) segmentation strictly on Stage-2 BLB crops,
+                     composited onto a `np.uint8` canvas for deduplicated pixel severity scoring
+        4. Graceful fallback to legacy full-frame fusion when legacy models return no Stage-1 candidates.
         """
-        import torch
-
         edge_label, edge_conf, edge_boxes = self._parse_edge_detections(edge_detections)
 
         # 1. Load image safely (supports Unicode paths on Windows & PIL fallback)
@@ -618,144 +1014,397 @@ class CloudInferencePipeline:
         height, width = img.shape[:2]
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
+        resnet_classes = (
+            int(getattr(self.resnet_model, "num_classes", self._resnet_num_classes))
+            if self.resnet_model is not None
+            else 0
+        )
+        unet_channels = (
+            int(getattr(self.unet_model, "out_channels", self._unet_out_channels))
+            if self.unet_model is not None
+            else 0
+        )
+        is_modern_cascade = (resnet_classes == 4) or (unet_channels >= 3)
+
         # ------------------------------------------------------------------
-        # Stage 1: YOLOv8 (`yolov8n_rice.tflite`) Tiled + Full-Frame Inference
+        # Stage 1: YOLOv8 + Native SAHI Localization
         # ------------------------------------------------------------------
-        yolo_detections: List[Dict[str, Any]] = []
+        stage1_all_dicts: List[Dict[str, Any]] = []
+        stage1_candidates: List[Dict[str, Any]] = []
         yolo_disease_label: Optional[str] = None
         yolo_disease_conf: float = 0.0
         yolo_top_label: Optional[str] = None
         yolo_top_conf: float = 0.0
+        sahi_metadata: Dict[str, Any] = {
+            "tile_size": get_sahi_tile_size(),
+            "overlap_ratio": get_sahi_overlap_ratio(),
+            "conf_threshold": get_sahi_conf_threshold(),
+            "tiled_inference": False,
+            "sahi_tiles": 0,
+        }
 
         with self._infer_lock:
             if self.yolo_tflite_detector is not None:
-                det_objs, raw_summary = self.yolo_tflite_detector.detect_tiled_with_raw_summary(img)
-                yolo_detections = [d.to_dict() for d in det_objs]
-                if yolo_detections:
-                    yolo_top_label = self._normalize_label(yolo_detections[0]["label"])
-                    yolo_top_conf = float(yolo_detections[0]["confidence"])
-                    for d in yolo_detections:
-                        norm_lbl = self._normalize_label(d["label"])
+                if (
+                    not isinstance(self.sahi_slicer, SahiTFLiteSlicer)
+                    or self.sahi_slicer.detector is not self.yolo_tflite_detector
+                ):
+                    self.sahi_slicer = SahiTFLiteSlicer(self.yolo_tflite_detector)
+                det_objs, raw_summary = self.sahi_slicer.detect_sliced(img)
+                if isinstance(raw_summary, dict):
+                    sahi_metadata = {
+                        "tile_size": int(raw_summary.get("sahi_tile_size", get_sahi_tile_size())),
+                        "overlap_ratio": float(raw_summary.get("sahi_overlap_ratio", get_sahi_overlap_ratio())),
+                        "conf_threshold": float(raw_summary.get("sahi_conf_threshold", get_sahi_conf_threshold())),
+                        "tiled_inference": bool(raw_summary.get("tiled_inference", False)),
+                        "sahi_tiles": int(raw_summary.get("sahi_tiles", 1)),
+                    }
+                stage1_all_dicts = [d.to_dict() for d in det_objs]
+                if stage1_all_dicts:
+                    yolo_top_label = self._normalize_label(stage1_all_dicts[0]["label"])
+                    yolo_top_conf = float(stage1_all_dicts[0]["confidence"])
+                    for d in stage1_all_dicts:
+                        norm_lbl = self._normalize_label(d.get("label"))
                         if norm_lbl in self.ACTIVE_DISEASE_CLASSES:
-                            yolo_disease_label = norm_lbl
-                            yolo_disease_conf = float(d["confidence"])
-                            break
+                            stage1_candidates.append(d)
+                            if yolo_disease_label is None:
+                                yolo_disease_label = norm_lbl
+                                yolo_disease_conf = float(d["confidence"])
                 elif raw_summary:
                     yolo_top_label = self._normalize_label(raw_summary.get("best_label"))
                     yolo_top_conf = float(raw_summary.get("max_confidence", 0.0))
 
-            # ------------------------------------------------------------------
-            # Stage 2: PyTorch RiceCanopyUNet Segmentation + OpenCV HSV Refinement
-            # ------------------------------------------------------------------
-            unet_prob_map = np.zeros((height, width), dtype=np.float32)
-            if self.unet_model is not None:
-                device = self.device or torch.device("cpu")
-                unet_resized = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
-                unet_input = np.transpose(unet_resized.astype(np.float32) / 255.0, (2, 0, 1))
-                unet_tensor = torch.from_numpy(np.ascontiguousarray(unet_input)).unsqueeze(0).to(device)
-                with torch.inference_mode():
-                    unet_out = self.unet_model(unet_tensor)
-                unet_mask_256 = unet_out[0, 0].detach().cpu().numpy()
-                unet_prob_map = cv2.resize(
-                    unet_mask_256, (width, height), interpolation=cv2.INTER_LINEAR
+            # Merge any non-overlapping edge-provided BLB candidate boxes into Stage-1 candidates
+            if edge_label in self.ACTIVE_DISEASE_CLASSES and edge_boxes:
+                from .models.yolo_tflite import YoloV8TFLiteDetector
+
+                existing_px_boxes = [
+                    d["box"]
+                    for d in stage1_candidates
+                    if isinstance(d.get("box"), list) and len(d["box"]) == 4
+                ]
+                for raw_eb in edge_boxes:
+                    px_eb = self._to_pixel_box(height, width, raw_eb)
+                    if px_eb is None:
+                        continue
+                    overlaps = any(
+                        YoloV8TFLiteDetector.calculate_iou(px_eb, eb) > 0.5
+                        for eb in existing_px_boxes
+                    )
+                    if not overlaps:
+                        stage1_candidates.append(
+                            {
+                                "class_index": 1,
+                                "label": "Bacterial Leaf Blight",
+                                "confidence": round(float(edge_conf), 4),
+                                "box": [round(v, 2) for v in px_eb],
+                                "source": "edge",
+                            }
+                        )
+                        existing_px_boxes.append(px_eb)
+
+            stage1_candidates.sort(key=lambda d: float(d.get("confidence", 0.0)), reverse=True)
+
+            # Determine whether to run Strict Sequential Cascade or graceful legacy fallback
+            run_cascade = bool(stage1_candidates) or (
+                is_modern_cascade and self.yolo_tflite_detector is not None
+            )
+
+            if not run_cascade:
+                return self._run_legacy_fallback(
+                    img=img,
+                    rgb=rgb,
+                    image_path=image_path,
+                    edge_label=edge_label,
+                    edge_conf=edge_conf,
+                    edge_boxes=edge_boxes,
+                    yolo_detections=stage1_all_dicts,
+                    yolo_disease_label=yolo_disease_label,
+                    yolo_disease_conf=yolo_disease_conf,
+                    yolo_top_label=yolo_top_label,
+                    yolo_top_conf=yolo_top_conf,
+                    sahi_metadata=sahi_metadata,
                 )
 
-            hsv_masks = self._compute_hsv_masks(img)
-            H = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[:, :, 0]
-            V = hsv_masks["V"]
-            S = hsv_masks["S"]
-            soil_mask = hsv_masks["soil_mask"]
-            glare_mask = hsv_masks["glare_mask"]
-            yellow_brown_mask = hsv_masks["yellow_brown_mask"]
-            white_mask = hsv_masks["white_mask"]
-            green_mask = hsv_masks["green_mask"]
+            # ------------------------------------------------------------------
+            # Strict Sequential Cascade (Stage 1 -> Stage 2 -> Stage 3)
+            # ------------------------------------------------------------------
+            stage2: Optional[Dict[str, Any]] = None
+            stage3: Optional[Dict[str, Any]] = None
 
-            # Hybrid refinement combining U-Net probability map with HSV+RGB BLB lesion masks.
-            # Exclude soil, specular glare, and pure bright white reflections while keeping pale straw BLB lesions.
-            bright_white_mask = white_mask & (V >= 220) & (S <= 35)
-            excluded_non_blb = soil_mask | glare_mask | bright_white_mask
-            unet_lesion_mask = (
-                (unet_prob_map >= 0.5)
-                & (V >= 30)
-                & (~green_mask)
-                & (~excluded_non_blb)
-            )
-            if (height * width) >= 500_000 and self.unet_model is not None:
-                unet_support = unet_prob_map >= 0.25
-                strong_necrotic_yb = (
-                    yellow_brown_mask
-                    & (H >= 8)
-                    & (H <= 30)
-                    & (S >= 65)
-                    & (V >= 50)
-                )
-                refined_yb_mask = (
-                    (yellow_brown_mask & unet_support)
-                    | (strong_necrotic_yb & (unet_prob_map >= 0.12))
-                    | (unet_lesion_mask & (S >= 25))
-                ) & (~excluded_non_blb)
-            else:
-                refined_yb_mask = (
-                    yellow_brown_mask | (unet_lesion_mask & (S >= 25))
-                ) & (~excluded_non_blb)
-            refined_green_mask = green_mask & (~refined_yb_mask)
-
-            total_green = int(np.sum(refined_green_mask))
-            total_yb = int(np.sum(refined_yb_mask))
-
-            combined_boxes = list(edge_boxes) if isinstance(edge_boxes, list) else []
-            for d in yolo_detections:
-                if d.get("label") != "Healthy" and isinstance(d.get("box"), list):
-                    combined_boxes.append(d["box"])
-
-            box_pixels = 0
-            for b in combined_boxes:
-                if isinstance(b, (list, tuple)) and len(b) == 4:
-                    box_w = max(0, int(round(float(b[2]))) - int(round(float(b[0]))))
-                    box_h = max(0, int(round(float(b[3]))) - int(round(float(b[1]))))
-                    box_pixels += box_w * box_h
-
-            total_discolored = total_yb
-            has_disease_hint = (
-                (edge_label in self.ACTIVE_DISEASE_CLASSES)
-                or (yolo_disease_label in self.ACTIVE_DISEASE_CLASSES)
-            )
-            if box_pixels > 0 and total_discolored == 0 and has_disease_hint:
-                total_discolored = box_pixels
-
-            total_canopy = total_green + total_discolored
-            if total_canopy <= 0:
+            if not stage1_candidates:
+                # Modern model had 0 Stage-1 boxes -> short-circuit Stage 2 & Stage 3 cleanly
+                classification = "Healthy"
                 severity_score = 0.0
-            else:
-                raw_severity = (total_discolored / total_canopy) * 100.0
-                severity_score = round(min(100.0, raw_severity), 2)
-
-            # ------------------------------------------------------------------
-            # Stage 3: PyTorch RiceDiscolorationResNet50 Batched ROI Verification
-            # ------------------------------------------------------------------
-            roi_boxes_for_resnet = list(combined_boxes)
-            if not roi_boxes_for_resnet and total_discolored > 0:
-                prelim_rois = self._extract_lesion_boxes(
-                    lesion_mask=refined_yb_mask,
-                    class_index=1,
-                    label="Bacterial Leaf Blight",
-                    confidence=0.8,
-                    max_boxes=6,
+                confidence = min(
+                    0.99,
+                    max(0.85, yolo_top_conf if yolo_top_label == "Healthy" else 0.0),
                 )
-                roi_boxes_for_resnet = [r["box"] for r in prelim_rois if isinstance(r.get("box"), list)]
+                yolo_detections: List[Dict[str, Any]] = []
+                rejected_crops: List[Dict[str, Any]] = []
+                hard_negative_candidate = bool(edge_label in self.ACTIVE_DISEASE_CLASSES)
+                resnet_probs = np.array([1.0, 0.0], dtype=np.float32)
+                four_class_probs = (
+                    {
+                        "BLB": 0.0,
+                        "Healthy_Canopy": 1.0,
+                        "Dead_Lower_Leaves": 0.0,
+                        "Glare_Water_Soil": 0.0,
+                    }
+                    if resnet_classes == 4
+                    else None
+                )
+                unet_mean_act = 0.0
+                label_canvas = np.zeros((height, width), dtype=np.uint8)
+                blb_pixels = 0
+                healthy_leaf_pixels = 0
+                crops_segmented = 0
+            else:
+                stage2 = self._filter_crops_with_resnet(rgb, stage1_candidates)
+                confirmed = stage2["confirmed_detections"]
+                rejected_crops = stage2["rejected_crops"]
+                resnet_probs = stage2["binary_probs"]
+                four_class_probs = stage2["four_class_probs"]
 
-            resnet_probs, resnet_label, resnet_conf = self._run_resnet_with_rois(
-                rgb=rgb,
-                roi_boxes=roi_boxes_for_resnet,
+                # Safety valve for legacy Nov-17 3-class ResNet weights until 4-class weights are deployed
+                if (
+                    not confirmed
+                    and stage2["resnet_num_classes"] == 3
+                    and not is_modern_cascade
+                    and float(stage1_candidates[0].get("confidence", 0.0)) >= 0.45
+                ):
+                    return self._run_legacy_fallback(
+                        img=img,
+                        rgb=rgb,
+                        image_path=image_path,
+                        edge_label=edge_label,
+                        edge_conf=edge_conf,
+                        edge_boxes=edge_boxes,
+                        yolo_detections=stage1_all_dicts,
+                        yolo_disease_label=yolo_disease_label,
+                        yolo_disease_conf=yolo_disease_conf,
+                        yolo_top_label=yolo_top_label,
+                        yolo_top_conf=yolo_top_conf,
+                        sahi_metadata=sahi_metadata,
+                    )
+
+                if not confirmed:
+                    # All Stage-1 crops rejected by ResNet -> DO NOT run Stage 3 U-Net
+                    classification = "Healthy"
+                    severity_score = 0.0
+                    yolo_detections = []
+                    hard_negative_candidate = True
+                    max_rej_conf = max(
+                        [float(r.get("resnet_confidence", 0.0)) for r in rejected_crops] + [0.0]
+                    )
+                    confidence = min(0.99, max(max_rej_conf, float(resnet_probs[0])))
+                    unet_mean_act = 0.0
+                    label_canvas = np.zeros((height, width), dtype=np.uint8)
+                    blb_pixels = 0
+                    healthy_leaf_pixels = 0
+                    crops_segmented = 0
+                else:
+                    stage3 = self._segment_confirmed_crops_unet(img, rgb, confirmed)
+                    classification = "Bacterial Leaf Blight"
+                    severity_score = stage3["severity_score"]
+                    yolo_detections = confirmed
+                    max_blb_prob = max(
+                        float(d.get("blb_probability", 0.0)) for d in confirmed
+                    )
+                    max_yolo_conf = max(
+                        float(d.get("confidence", 0.0)) for d in confirmed
+                    )
+                    confidence = min(0.99, max(max_blb_prob, max_yolo_conf))
+                    unet_mean_act = stage3["unet_mean_activation"]
+                    label_canvas = stage3["label_canvas"]
+                    blb_pixels = stage3["blb_pixels"]
+                    healthy_leaf_pixels = stage3["healthy_leaf_pixels"]
+                    crops_segmented = stage3["crops_segmented"]
+                    hard_negative_candidate = bool(rejected_crops)
+
+        normalized_boxes = self._build_normalized_boxes(yolo_detections, width, height)
+
+        mask_bytes, mask_relative_path = self._render_overlay_and_encode_mask(
+            img=img,
+            green_mask=(label_canvas == 1),
+            yb_mask=(label_canvas == 2),
+            white_mask=None,
+            yolo_detections=yolo_detections,
+            image_path=image_path,
+        )
+
+        recommendation = self.RECOMMENDATIONS.get(
+            classification,
+            "Canopy is showing discoloration. Monitor field regularly and test soil/leaf samples.",
+        )
+        model_used = (
+            "YOLOv8-TFLite (SAHI) + ResNet-50 (4-Class) + ResNet34-UNet (3-Class)"
+            if is_modern_cascade
+            else "YOLOv8n-TFLite + RiceCanopyUNet + ResNet-50 (SAHI Sequential Cascade)"
+        )
+
+        return {
+            "model_used": model_used,
+            "classification_label": classification,
+            "confidence_score": round(float(confidence), 2),
+            "severity_score": severity_score,
+            "treatment_recommendation": recommendation,
+            "mask_relative_path": mask_relative_path,
+            "mask_bytes": mask_bytes,
+            "yolo_detections": yolo_detections,
+            "normalized_boxes": normalized_boxes,
+            "resnet_probabilities": {
+                cls_name: round(float(resnet_probs[i]), 4)
+                for i, cls_name in enumerate(self.DISEASE_CLASSES)
+            },
+            "resnet_4class_probabilities": four_class_probs,
+            "unet_mean_activation": round(float(unet_mean_act), 4),
+            "cascade_mode": "sequential",
+            "sahi_metadata": sahi_metadata,
+            "stage1_candidates_count": len(stage1_candidates),
+            "stage2_confirmed_count": len(yolo_detections),
+            "stage2_rejected_count": len(rejected_crops),
+            "stage3_crops_segmented": crops_segmented,
+            "rejected_crops": rejected_crops,
+            "hard_negative_candidate": hard_negative_candidate,
+            "severity_pixels": {
+                "blb_pixels": blb_pixels,
+                "healthy_leaf_pixels": healthy_leaf_pixels,
+            },
+            "processed_at": _get_now(),
+            "status": "COMPLETED",
+        }
+
+    def _run_legacy_fallback(
+        self,
+        img: np.ndarray,
+        rgb: np.ndarray,
+        image_path: str,
+        edge_label: Optional[str],
+        edge_conf: float,
+        edge_boxes: List[List[float]],
+        yolo_detections: List[Dict[str, Any]],
+        yolo_disease_label: Optional[str],
+        yolo_disease_conf: float,
+        yolo_top_label: Optional[str],
+        yolo_top_conf: float,
+        sahi_metadata: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Graceful fallback for legacy 2/3-class ResNet + 1-channel U-Net weights when
+        Stage 1 yields zero candidates or legacy Nov-17 weights require full-frame fusion.
+        Called inside `self._infer_lock`.
+        """
+        import torch
+
+        height, width = img.shape[:2]
+
+        # Full-frame 1-channel U-Net + OpenCV HSV refinement
+        unet_prob_map = np.zeros((height, width), dtype=np.float32)
+        if self.unet_model is not None:
+            device = self.device or torch.device("cpu")
+            unet_size = int(getattr(self.unet_model, "recommended_input_size", 256))
+            unet_resized = cv2.resize(rgb, (unet_size, unet_size), interpolation=cv2.INTER_LINEAR)
+            unet_input = np.transpose(unet_resized.astype(np.float32) / 255.0, (2, 0, 1))
+            unet_tensor = torch.from_numpy(np.ascontiguousarray(unet_input)).unsqueeze(0).to(device)
+            with torch.inference_mode():
+                unet_out = self.unet_model(unet_tensor)
+            if int(unet_out.shape[1]) >= 3:
+                unet_mask = unet_out[0, 2].detach().cpu().numpy()
+            else:
+                unet_mask = unet_out[0, 0].detach().cpu().numpy()
+            unet_prob_map = cv2.resize(unet_mask, (width, height), interpolation=cv2.INTER_LINEAR)
+
+        hsv_masks = self._compute_hsv_masks(img)
+        H = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[:, :, 0]
+        V = hsv_masks["V"]
+        S = hsv_masks["S"]
+        soil_mask = hsv_masks["soil_mask"]
+        glare_mask = hsv_masks["glare_mask"]
+        yellow_brown_mask = hsv_masks["yellow_brown_mask"]
+        white_mask = hsv_masks["white_mask"]
+        green_mask = hsv_masks["green_mask"]
+
+        bright_white_mask = white_mask & (V >= 220) & (S <= 35)
+        excluded_non_blb = soil_mask | glare_mask | bright_white_mask
+        unet_lesion_mask = (
+            (unet_prob_map >= 0.5)
+            & (V >= 30)
+            & (~green_mask)
+            & (~excluded_non_blb)
+        )
+        if (height * width) >= 300_000 and self.unet_model is not None:
+            unet_support = unet_prob_map >= 0.25
+            strong_necrotic_yb = (
+                yellow_brown_mask
+                & (H >= 8)
+                & (H <= 30)
+                & (S >= 65)
+                & (V >= 50)
             )
+            refined_yb_mask = (
+                (yellow_brown_mask & unet_support)
+                | (strong_necrotic_yb & (unet_prob_map >= 0.12))
+                | (unet_lesion_mask & (S >= 25))
+            ) & (~excluded_non_blb)
+        else:
+            refined_yb_mask = (
+                yellow_brown_mask | (unet_lesion_mask & (S >= 25))
+            ) & (~excluded_non_blb)
+        refined_green_mask = green_mask & (~refined_yb_mask)
 
-        # ------------------------------------------------------------------
-        # Stage 4: Multi-Model Decision Fusion & Visual Mask Generation
-        # ------------------------------------------------------------------
+        total_green = int(np.sum(refined_green_mask))
+        total_yb = int(np.sum(refined_yb_mask))
+
+        combined_boxes = list(edge_boxes) if isinstance(edge_boxes, list) else []
+        for d in yolo_detections:
+            if d.get("label") != "Healthy" and isinstance(d.get("box"), list):
+                combined_boxes.append(d["box"])
+
+        box_pixels = 0
+        for b in combined_boxes:
+            if isinstance(b, (list, tuple)) and len(b) == 4:
+                box_w = max(0, int(round(float(b[2]))) - int(round(float(b[0]))))
+                box_h = max(0, int(round(float(b[3]))) - int(round(float(b[1]))))
+                box_pixels += box_w * box_h
+
+        total_discolored = total_yb
+        has_disease_hint = (
+            (edge_label in self.ACTIVE_DISEASE_CLASSES)
+            or (yolo_disease_label in self.ACTIVE_DISEASE_CLASSES)
+        )
+        if box_pixels > 0 and total_discolored == 0 and has_disease_hint:
+            total_discolored = box_pixels
+
+        total_canopy = total_green + total_discolored
+        if total_canopy <= 0:
+            severity_score = 0.0
+        else:
+            raw_severity = (total_discolored / total_canopy) * 100.0
+            severity_score = round(min(100.0, raw_severity), 2)
+
+        unet_gated = (height * width) >= 300_000 and self.unet_model is not None
+        rois_are_neural = bool(combined_boxes) or unet_gated
+        roi_boxes_for_resnet = list(combined_boxes)
+        if not roi_boxes_for_resnet and total_discolored > 0:
+            prelim_rois = self._extract_lesion_boxes(
+                lesion_mask=refined_yb_mask,
+                class_index=1,
+                label="Bacterial Leaf Blight",
+                confidence=0.8,
+                max_boxes=6,
+            )
+            roi_boxes_for_resnet = [r["box"] for r in prelim_rois if isinstance(r.get("box"), list)]
+
+        resnet_probs, resnet_label, resnet_conf = self._run_resnet_with_rois(
+            rgb=rgb,
+            roi_boxes=roi_boxes_for_resnet,
+            rois_are_neural=rois_are_neural,
+        )
+
         unet_mean_act = float(np.mean(unet_prob_map))
         resnet_healthy_prob = float(resnet_probs[0])
         resnet_blb_prob = float(resnet_probs[1]) if len(resnet_probs) > 1 else 0.0
-
         has_explicit_edge_boxes = bool(edge_boxes) and box_pixels > 0
 
         healthy_override = (
@@ -763,19 +1412,9 @@ class CloudInferencePipeline:
             and not has_explicit_edge_boxes
             and resnet_label == "Healthy"
             and (
-                (
-                    resnet_healthy_prob >= 0.60
-                    and unet_mean_act < 0.05
-                )
-                or (
-                    resnet_healthy_prob >= 0.75
-                    and unet_mean_act < 0.05
-                    and severity_score < 12.0
-                )
-                or (
-                    resnet_blb_prob < 0.15
-                    and unet_mean_act < 0.05
-                )
+                (resnet_healthy_prob >= 0.60 and unet_mean_act < 0.05)
+                or (resnet_healthy_prob >= 0.75 and unet_mean_act < 0.05 and severity_score < 12.0)
+                or (resnet_blb_prob < 0.15 and unet_mean_act < 0.05)
             )
         )
 
@@ -811,12 +1450,10 @@ class CloudInferencePipeline:
                     ),
                 )
 
-        # Populate or supplement lesion bounding boxes from the refined BLB segmentation mask
         if classification != "Healthy":
             cls_idx = self.DISEASE_CLASSES.index(classification)
-            target_lesion_mask = refined_yb_mask
             lesion_boxes = self._extract_lesion_boxes(
-                lesion_mask=target_lesion_mask,
+                lesion_mask=refined_yb_mask,
                 class_index=cls_idx,
                 label=classification,
                 confidence=confidence,
@@ -825,7 +1462,6 @@ class CloudInferencePipeline:
             if not yolo_detections:
                 yolo_detections = lesion_boxes
             elif lesion_boxes:
-                # Supplement any TFLite boxes with non-overlapping segmentation lesion boxes
                 existing_boxes = [
                     d["box"] for d in yolo_detections if isinstance(d.get("box"), list) and len(d["box"]) == 4
                 ]
@@ -857,22 +1493,7 @@ class CloudInferencePipeline:
                         }
                     )
 
-        # Build normalized [0..1] bounding boxes for responsive web/mobile UI overlays
-        normalized_boxes: List[List[float]] = []
-        for det in yolo_detections:
-            if isinstance(det.get("norm_box"), list) and len(det["norm_box"]) == 4:
-                normalized_boxes.append(det["norm_box"])
-            elif isinstance(det.get("box"), list) and len(det["box"]) == 4:
-                bx = det["box"]
-                if max(bx) <= 1.0:
-                    normalized_boxes.append([round(float(v), 4) for v in bx])
-                else:
-                    normalized_boxes.append([
-                        round(max(0.0, min(1.0, float(bx[0]) / max(1, width))), 4),
-                        round(max(0.0, min(1.0, float(bx[1]) / max(1, height))), 4),
-                        round(max(0.0, min(1.0, float(bx[2]) / max(1, width))), 4),
-                        round(max(0.0, min(1.0, float(bx[3]) / max(1, height))), 4),
-                    ])
+        normalized_boxes = self._build_normalized_boxes(yolo_detections, width, height)
 
         mask_bytes, mask_relative_path = self._render_overlay_and_encode_mask(
             img=img,
@@ -902,7 +1523,22 @@ class CloudInferencePipeline:
                 cls_name: round(float(resnet_probs[i]), 4)
                 for i, cls_name in enumerate(self.DISEASE_CLASSES)
             },
-            "unet_mean_activation": round(float(np.mean(unet_prob_map)), 4),
+            "resnet_4class_probabilities": None,
+            "unet_mean_activation": round(float(unet_mean_act), 4),
+            "cascade_mode": "legacy_fallback",
+            "sahi_metadata": sahi_metadata,
+            "stage1_candidates_count": len(yolo_detections),
+            "stage2_confirmed_count": len(yolo_detections) if classification != "Healthy" else 0,
+            "stage2_rejected_count": 0,
+            "stage3_crops_segmented": 1 if self.unet_model is not None else 0,
+            "rejected_crops": [],
+            "hard_negative_candidate": bool(
+                edge_label in self.ACTIVE_DISEASE_CLASSES and classification == "Healthy"
+            ),
+            "severity_pixels": {
+                "blb_pixels": total_discolored,
+                "healthy_leaf_pixels": total_green,
+            },
             "processed_at": _get_now(),
             "status": "COMPLETED",
         }

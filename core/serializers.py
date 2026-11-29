@@ -1,6 +1,14 @@
 from rest_framework import serializers
 from .archive import compute_archive_metadata
-from .models import SurveyMission, DroneFlight, ImageCapture, EdgeInferenceResult, CloudInferenceResult, AnalyticsReport
+from .models import (
+    SurveyMission,
+    DroneFlight,
+    ImageCapture,
+    EdgeInferenceResult,
+    CloudInferenceResult,
+    AnalyticsReport,
+    HardNegativeSample,
+)
 
 class SurveyMissionSerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(required=False)
@@ -54,6 +62,29 @@ class CloudInferenceResultSerializer(serializers.ModelSerializer):
             'treatment_recommendation', 'error_message', 'processed_at',
             'review_status', 'review_notes', 'reviewed_label',
             'reviewed_by', 'reviewed_at',
+            'resnet_4class_probabilities', 'is_hard_negative',
+        ]
+
+
+class HardNegativeSampleSerializer(serializers.ModelSerializer):
+    flight_title = serializers.CharField(source='flight.title', read_only=True)
+
+    class Meta:
+        model = HardNegativeSample
+        fields = [
+            'id',
+            'image',
+            'flight',
+            'flight_title',
+            'crop_file',
+            'resnet_class',
+            'resnet_confidence',
+            'yolo_confidence',
+            'bounding_box',
+            'source_trigger',
+            'exported',
+            'exported_at',
+            'created_at',
         ]
 
 class ImageCaptureSerializer(serializers.ModelSerializer):

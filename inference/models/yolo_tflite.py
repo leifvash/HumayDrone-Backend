@@ -48,7 +48,11 @@ class YoloV8TFLiteDetector:
     IOU_THRESHOLD = 0.45
     NUM_THREADS = 4
 
-    # Matches 2 active classes (Healthy vs Bacterial Leaf Blight) while suppressing legacy channels.
+    # Supports 1-class BLB detector ([1, 5, N]), 2-class ([1, 6, N]), and legacy 3/4-class exports.
+    SINGLE_CLASS_LABELS = [
+        "Bacterial Leaf Blight",
+    ]
+
     RAW_LABELS = [
         "Healthy",
         "Bacterial Leaf Blight",
@@ -124,6 +128,16 @@ class YoloV8TFLiteDetector:
         self.input_details = self.interpreter.get_input_details()
         self.output_details = self.interpreter.get_output_details()
 
+        input_shape = self.input_details[0]["shape"]
+        if len(input_shape) == 4 and int(input_shape[1]) == self.NUM_CHANNELS:
+            in_h, in_w = int(input_shape[2]), int(input_shape[3])
+        elif len(input_shape) == 4:
+            in_h, in_w = int(input_shape[1]), int(input_shape[2])
+        else:
+            in_h, in_w = self.MODEL_INPUT_SIZE, self.MODEL_INPUT_SIZE
+        self.input_height = in_h if in_h > 0 else self.MODEL_INPUT_SIZE
+        self.input_width = in_w if in_w > 0 else self.MODEL_INPUT_SIZE
+
     @staticmethod
     def _read_image_bgr(image_path: str) -> Optional[np.ndarray]:
         if not image_path or not os.path.exists(image_path):
@@ -179,13 +193,15 @@ class YoloV8TFLiteDetector:
         if bgr is None:
             raise ValueError("Invalid or empty image array passed to preprocess()")
 
+        in_w = getattr(self, "input_width", self.MODEL_INPUT_SIZE)
+        in_h = getattr(self, "input_height", self.MODEL_INPUT_SIZE)
         orig_h, orig_w = bgr.shape[:2]
-        if orig_w == self.MODEL_INPUT_SIZE and orig_h == self.MODEL_INPUT_SIZE:
+        if orig_w == in_w and orig_h == in_h:
             resized_bgr = bgr
         else:
             resized_bgr = cv2.resize(
                 bgr,
-                (self.MODEL_INPUT_SIZE, self.MODEL_INPUT_SIZE),
+                (in_w, in_h),
                 interpolation=cv2.INTER_LINEAR,
             )
 
@@ -263,74 +279,25 @@ class YoloV8TFLiteDetector:
         confidence_threshold: Optional[float] = None,
         iou_threshold: Optional[float] = None,
         tile_threshold: int = 1400,
-        overlap: float = 0.2,
+        overlap: Optional[float] = None,
+        tile_size: Optional[int] = None,
+        max_detections: Optional[int] = None,
     ) -> Tuple[List[DetectionResult], Dict[str, Any]]:
         """
-        Runs full-frame inference plus 2x2 overlapping tiles for large aerial images
-        so small panicle / leaf-tip lesions are not lost in 640x640 downscaling.
+        Delegates tiled inference to native `SahiTFLiteSlicer` using configurable
+        `SAHI_TILE_SIZE`, `SAHI_OVERLAP_RATIO`, and `SAHI_CONF_THRESHOLD` env vars.
         """
-        if isinstance(image, str):
-            img_bgr = self._read_image_bgr(image)
-        else:
-            img_bgr = self._ensure_bgr_uint8(image)
+        from ..sahi_slicer import SahiTFLiteSlicer
 
-        if img_bgr is None or img_bgr.size == 0:
-            return [], {"max_confidence": 0.0, "best_class_index": 0, "best_label": "Healthy"}
-
-        orig_h, orig_w = img_bgr.shape[:2]
-        full_dets, best_summary = self.detect_with_raw_summary(
-            img_bgr,
-            confidence_threshold=confidence_threshold,
+        slicer = SahiTFLiteSlicer(self)
+        return slicer.detect_sliced(
+            image=image,
+            tile_size=tile_size,
+            overlap_ratio=overlap,
+            conf_threshold=confidence_threshold,
             iou_threshold=iou_threshold,
+            max_detections=max_detections,
         )
-
-        if max(orig_w, orig_h) < tile_threshold or min(orig_w, orig_h) < 320:
-            return full_dets, best_summary
-
-        # Skip tiling if the loaded model is a non-rice export (e.g. COCO 80-class)
-        if best_summary.get("ignored_non_rice_model"):
-            return [], best_summary
-
-        tile_w = max(320, int(round(orig_w * (0.5 + overlap / 2.0))))
-        tile_h = max(320, int(round(orig_h * (0.5 + overlap / 2.0))))
-        x_starts = sorted({0, max(0, orig_w - tile_w)})
-        y_starts = sorted({0, max(0, orig_h - tile_h)})
-
-        all_detections = list(full_dets)
-        for y1 in y_starts:
-            y2 = min(orig_h, y1 + tile_h)
-            for x1 in x_starts:
-                x2 = min(orig_w, x1 + tile_w)
-                tile_bgr = img_bgr[y1:y2, x1:x2]
-                tile_dets, tile_summary = self.detect_with_raw_summary(
-                    tile_bgr,
-                    confidence_threshold=confidence_threshold,
-                    iou_threshold=iou_threshold,
-                )
-                if float(tile_summary.get("max_confidence", 0.0)) > float(
-                    best_summary.get("max_confidence", 0.0)
-                ):
-                    best_summary = tile_summary
-                for det in tile_dets:
-                    bx1, by1, bx2, by2 = det.box
-                    all_detections.append(
-                        DetectionResult(
-                            class_index=det.class_index,
-                            label=det.label,
-                            confidence=det.confidence,
-                            box=[
-                                float(np.clip(bx1 + x1, 0.0, float(orig_w))),
-                                float(np.clip(by1 + y1, 0.0, float(orig_h))),
-                                float(np.clip(bx2 + x1, 0.0, float(orig_w))),
-                                float(np.clip(by2 + y1, 0.0, float(orig_h))),
-                            ],
-                        )
-                    )
-
-        nms_thresh = self.iou_threshold if iou_threshold is None else float(iou_threshold)
-        merged = self.apply_nms(all_detections, nms_thresh)
-        best_summary["tiled_inference"] = True
-        return merged, best_summary
 
     def decode_output(
         self,
@@ -398,6 +365,8 @@ class YoloV8TFLiteDetector:
             active_labels = self.LEGACY_4_CLASS_LABELS
         elif feature_classes == 3:
             active_labels = self.LEGACY_3_CLASS_LABELS
+        elif feature_classes == 1:
+            active_labels = self.SINGLE_CLASS_LABELS
         else:
             active_labels = self.LABELS
         num_classes = min(len(active_labels), feature_classes)
@@ -412,12 +381,15 @@ class YoloV8TFLiteDetector:
         # Summary across all anchors even if below threshold
         overall_best_anchor = int(np.argmax(max_confidences))
         overall_max_conf = float(max_confidences[overall_best_anchor])
-        raw_best_cls = int(best_class_indices[overall_best_anchor]) if overall_max_conf > 0.0 else 0
-        overall_best_label = (
-            active_labels[raw_best_cls]
-            if 0 <= raw_best_cls < len(active_labels) and active_labels[raw_best_cls]
-            else "Healthy"
-        )
+        if overall_max_conf > 0.0:
+            raw_best_cls = int(best_class_indices[overall_best_anchor])
+            overall_best_label = (
+                active_labels[raw_best_cls]
+                if 0 <= raw_best_cls < len(active_labels) and active_labels[raw_best_cls]
+                else "Healthy"
+            )
+        else:
+            overall_best_label = "Healthy"
         overall_best_cls = (
             self.LABELS.index(overall_best_label)
             if overall_best_label in self.LABELS
@@ -432,8 +404,10 @@ class YoloV8TFLiteDetector:
             "num_classes": num_classes,
         }
 
-        scale_x = float(orig_width) / float(self.MODEL_INPUT_SIZE)
-        scale_y = float(orig_height) / float(self.MODEL_INPUT_SIZE)
+        in_w = float(getattr(self, "input_width", self.MODEL_INPUT_SIZE))
+        in_h = float(getattr(self, "input_height", self.MODEL_INPUT_SIZE))
+        scale_x = float(orig_width) / in_w
+        scale_y = float(orig_height) / in_h
 
         # Match YoloV8Detector.kt: score > 0.0f and maxConfidence >= CONFIDENCE_THRESHOLD
         passing_indices = np.where((max_confidences >= conf_thresh) & (max_confidences > 0.0))[0]
@@ -461,10 +435,10 @@ class YoloV8TFLiteDetector:
 
             # Scale up if model outputs normalized coordinates [0..1]
             if cx <= 1.0 and cy <= 1.0 and w <= 1.0 and h <= 1.0:
-                cx *= self.MODEL_INPUT_SIZE
-                cy *= self.MODEL_INPUT_SIZE
-                w *= self.MODEL_INPUT_SIZE
-                h *= self.MODEL_INPUT_SIZE
+                cx *= in_w
+                cy *= in_h
+                w *= in_w
+                h *= in_h
 
             x_min_640 = cx - w / 2.0
             y_min_640 = cy - h / 2.0

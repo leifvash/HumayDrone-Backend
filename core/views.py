@@ -1,5 +1,9 @@
 import json
+import tempfile
 import uuid
+import zipfile
+from django.db.models import Count
+from django.http import FileResponse
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.views import APIView
@@ -14,13 +18,22 @@ from .archive import (
     is_archive_expired,
     purge_expired_archived_records,
 )
-from .models import SurveyMission, DroneFlight, ImageCapture, EdgeInferenceResult, CloudInferenceResult, AnalyticsReport
+from .models import (
+    SurveyMission,
+    DroneFlight,
+    ImageCapture,
+    EdgeInferenceResult,
+    CloudInferenceResult,
+    AnalyticsReport,
+    HardNegativeSample,
+)
 from .serializers import (
     SurveyMissionSerializer,
     DroneFlightSerializer,
     ImageCaptureSerializer,
     CloudInferenceResultSerializer,
-    AnalyticsReportSerializer
+    AnalyticsReportSerializer,
+    HardNegativeSampleSerializer,
 )
 from .storage import local_image_path
 from inference.tasks import process_cloud_inference_task
@@ -875,3 +888,178 @@ class FlightAnalyticsReportView(APIView):
         report = _compute_and_store_flight_report(flight)
         serializer = AnalyticsReportSerializer(report)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+def _parse_int_query(raw_val, default: int, min_val: int, max_val: int) -> int:
+    if raw_val is None or str(raw_val).strip() == '':
+        return default
+    try:
+        parsed = int(str(raw_val).strip())
+        return max(min_val, min(max_val, parsed))
+    except (ValueError, TypeError):
+        return default
+
+
+def _parse_bool_query(raw_val, default: bool) -> bool:
+    if raw_val is None or str(raw_val).strip() == '':
+        return default
+    lower = str(raw_val).strip().lower()
+    if lower in ('true', '1', 'yes'):
+        return True
+    if lower in ('false', '0', 'no'):
+        return False
+    return default
+
+
+class HardNegativeListView(APIView):
+    """
+    Returns summary statistics and recent crops captured by the Hard-Negative Flywheel.
+    Supports optional `resnet_class`, `exported`, `flight_id`, and `limit` query params.
+    """
+    def get(self, request, *args, **kwargs):
+        base_qs = HardNegativeSample.objects.select_related('flight', 'image').order_by('-created_at')
+
+        flight_id = request.query_params.get('flight_id')
+        if flight_id:
+            try:
+                base_qs = base_qs.filter(flight_id=int(flight_id))
+            except (ValueError, TypeError):
+                pass
+
+        counts_by_class = {
+            'Healthy_Canopy': 0,
+            'Dead_Lower_Leaves': 0,
+            'Glare_Water_Soil': 0,
+        }
+        for row in base_qs.order_by().values('resnet_class').annotate(cnt=Count('id')):
+            cls_name = row.get('resnet_class')
+            if cls_name in counts_by_class:
+                counts_by_class[cls_name] = int(row['cnt'])
+
+        total_count = base_qs.count()
+        unexported_count = base_qs.filter(exported=False).count()
+
+        filtered_qs = base_qs
+        resnet_class = str(request.query_params.get('resnet_class') or '').strip()
+        if resnet_class:
+            filtered_qs = filtered_qs.filter(resnet_class=resnet_class)
+
+        exported_param = request.query_params.get('exported')
+        if exported_param is not None and str(exported_param).strip() != '':
+            filtered_qs = filtered_qs.filter(exported=_parse_bool_query(exported_param, False))
+
+        limit = _parse_int_query(request.query_params.get('limit'), default=50, min_val=1, max_val=500)
+        samples = list(filtered_qs[:limit])
+        serializer = HardNegativeSampleSerializer(samples, many=True, context={'request': request})
+
+        return Response(
+            {
+                'total_count': total_count,
+                'unexported_count': unexported_count,
+                'counts_by_class': counts_by_class,
+                'samples': serializer.data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class HardNegativeExportView(APIView):
+    """
+    Streams a memory-bounded SpooledTemporaryFile ZIP archive of hard-negative crops
+    formatted directly for `ml-training/assemble_hybrid_dataset.py --import-hard-negatives`.
+    """
+    def get(self, request, *args, **kwargs):
+        limit = _parse_int_query(request.query_params.get('limit'), default=200, min_val=1, max_val=1000)
+        only_unexported = _parse_bool_query(request.query_params.get('only_unexported'), default=False)
+        mark_exported = _parse_bool_query(request.query_params.get('mark_exported'), default=True)
+
+        qs = HardNegativeSample.objects.select_related('image', 'flight').order_by('-created_at')
+        resnet_class = str(request.query_params.get('resnet_class') or '').strip()
+        if resnet_class:
+            qs = qs.filter(resnet_class=resnet_class)
+
+        flight_id = request.query_params.get('flight_id')
+        if flight_id:
+            try:
+                qs = qs.filter(flight_id=int(flight_id))
+            except (ValueError, TypeError):
+                pass
+
+        if only_unexported:
+            qs = qs.filter(exported=False)
+
+        samples = list(qs[:limit])
+        now = timezone.now()
+        stamp = now.strftime('%Y%m%d_%H%M%S')
+
+        # Spill to disk once archive exceeds 10 MB so Render workers never OOM
+        spool = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode='w+b')
+        try:
+            manifest_samples = []
+            exported_ids = []
+            counts_by_class = {
+                'Healthy_Canopy': 0,
+                'Dead_Lower_Leaves': 0,
+                'Glare_Water_Soil': 0,
+            }
+
+            with zipfile.ZipFile(spool, mode='w', compression=zipfile.ZIP_DEFLATED) as zf:
+                for sample in samples:
+                    if not sample.crop_file or not getattr(sample.crop_file, 'name', None):
+                        continue
+                    try:
+                        with sample.crop_file.open('rb') as f:
+                            raw_bytes = f.read()
+                    except Exception:
+                        continue
+                    if not raw_bytes:
+                        continue
+
+                    if sample.source_trigger == 'edge_false_positive':
+                        arc_path = f"yolo_negatives/hn_{sample.id}_img{sample.image_id}.jpg"
+                    else:
+                        arc_path = f"resnet/{sample.resnet_class}/hn_{sample.id}_img{sample.image_id}.jpg"
+
+                    zf.writestr(arc_path, raw_bytes)
+                    exported_ids.append(sample.id)
+                    if sample.resnet_class in counts_by_class:
+                        counts_by_class[sample.resnet_class] += 1
+
+                    manifest_samples.append({
+                        'id': sample.id,
+                        'image_id': sample.image_id,
+                        'flight_id': sample.flight_id,
+                        'archive_path': arc_path,
+                        'resnet_class': sample.resnet_class,
+                        'resnet_confidence': round(float(sample.resnet_confidence), 4),
+                        'yolo_confidence': round(float(sample.yolo_confidence), 4),
+                        'bounding_box': sample.bounding_box,
+                        'source_trigger': sample.source_trigger,
+                        'created_at': sample.created_at.isoformat() if sample.created_at else None,
+                    })
+
+                manifest = {
+                    'exported_at': now.isoformat(),
+                    'total_samples': len(manifest_samples),
+                    'limit': limit,
+                    'counts_by_class': counts_by_class,
+                    'samples': manifest_samples,
+                }
+                zf.writestr('manifest.json', json.dumps(manifest, indent=2))
+
+            if mark_exported and exported_ids:
+                HardNegativeSample.objects.filter(id__in=exported_ids).update(
+                    exported=True,
+                    exported_at=now,
+                )
+
+            spool.seek(0)
+            return FileResponse(
+                spool,
+                as_attachment=True,
+                filename=f"humaydrone_hard_negatives_{stamp}.zip",
+                content_type='application/zip',
+            )
+        except Exception:
+            spool.close()
+            raise

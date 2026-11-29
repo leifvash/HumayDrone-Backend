@@ -1,5 +1,12 @@
 from django.contrib import admin
-from .models import DroneFlight, ImageCapture, EdgeInferenceResult, CloudInferenceResult, AnalyticsReport
+from .models import (
+    DroneFlight,
+    ImageCapture,
+    EdgeInferenceResult,
+    CloudInferenceResult,
+    AnalyticsReport,
+    HardNegativeSample,
+)
 
 @admin.register(DroneFlight)
 class DroneFlightAdmin(admin.ModelAdmin):
@@ -24,3 +31,9 @@ class CloudInferenceResultAdmin(admin.ModelAdmin):
 @admin.register(AnalyticsReport)
 class AnalyticsReportAdmin(admin.ModelAdmin):
     list_display = ('id', 'flight', 'created_at')
+
+
+@admin.register(HardNegativeSample)
+class HardNegativeSampleAdmin(admin.ModelAdmin):
+    list_display = ('id', 'image', 'flight', 'resnet_class', 'resnet_confidence', 'source_trigger', 'exported', 'created_at')
+    list_filter = ('resnet_class', 'source_trigger', 'exported')

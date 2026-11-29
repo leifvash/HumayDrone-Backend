@@ -47,8 +47,8 @@ def _safe_delete_field_file(field_file) -> None:
 
 def delete_flight_permanently(flight: DroneFlight) -> int:
     """
-    Deletes stored original captures + segmentation masks for `flight` and
-    removes the DroneFlight record (cascading images, inference results, reports).
+    Deletes stored original captures, segmentation masks, and hard-negative crops for `flight`,
+    then removes the DroneFlight record (cascading images, inference results, reports, and samples).
     """
     images = list(flight.images.select_related("cloud_result").all())
     for img in images:
@@ -56,6 +56,8 @@ def delete_flight_permanently(flight: DroneFlight) -> int:
         cloud = getattr(img, "cloud_result", None)
         if cloud is not None:
             _safe_delete_field_file(cloud.segmentation_mask)
+    for hn in flight.hard_negatives.all():
+        _safe_delete_field_file(hn.crop_file)
     flight.delete()
     return len(images)
 

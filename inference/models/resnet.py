@@ -1,10 +1,14 @@
 """
-ResNet-50 deep feature extractor and binary classifier for rice discoloration symptoms.
-Targets 2 active classes:
-0: Healthy
-1: Bacterial Leaf Blight (BLB)
+ResNet-50 deep feature extractor and classifier for rice discoloration symptoms.
+Supports both the 4-class false-positive filter taxonomy:
+  0: BLB
+  1: Healthy_Canopy
+  2: Dead_Lower_Leaves
+  3: Glare_Water_Soil
+and legacy 2-class/3-class checkpoints (Healthy vs Bacterial Leaf Blight).
 
-Implements pure PyTorch residual blocks to eliminate torchvision dependencies and save 110MB RAM.
+Keeps inference 100% pure-PyTorch (when pretrained=False) while transferring
+torchvision ImageNet weights into PureResNet50 when pretrained=True during training.
 """
 try:
     import torch
@@ -12,6 +16,9 @@ try:
 except ImportError:
     torch = None
     nn = None
+
+RESNET_4_CLASSES = ("BLB", "Healthy_Canopy", "Dead_Lower_Leaves", "Glare_Water_Soil")
+RESNET_2_CLASSES = ("Healthy", "Bacterial Leaf Blight")
 
 if nn is not None:
     class Bottleneck(nn.Module):
@@ -40,7 +47,7 @@ if nn is not None:
             return self.relu(out)
 
     class PureResNet50(nn.Module):
-        def __init__(self, num_classes=2):
+        def __init__(self, num_classes=4):
             super().__init__()
             self.inplanes = 64
             self.conv1 = nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3, bias=False)
@@ -81,12 +88,59 @@ if nn is not None:
             return self.fc(x)
 
     class RiceDiscolorationResNet50(nn.Module):
-        def __init__(self, num_classes=2, pretrained=False):
+        def __init__(self, num_classes=4, pretrained=False):
             super().__init__()
-            self.base = PureResNet50(num_classes=num_classes)
+            self.num_classes = int(num_classes)
+            self.class_names = RESNET_4_CLASSES if self.num_classes == 4 else RESNET_2_CLASSES
+            self.base = PureResNet50(num_classes=self.num_classes)
+            if pretrained:
+                self._load_imagenet_backbone()
+
+        def _load_imagenet_backbone(self) -> None:
+            import torchvision.models as models
+
+            try:
+                tv_model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+            except AttributeError:
+                tv_model = models.resnet50(pretrained=True)
+
+            tv_sd = tv_model.state_dict()
+            backbone_sd = {k: v for k, v in tv_sd.items() if not k.startswith("fc.")}
+            missing, unexpected = self.base.load_state_dict(backbone_sd, strict=False)
+            if unexpected:
+                raise RuntimeError(f"Unexpected keys during ImageNet ResNet-50 transfer: {unexpected}")
+            non_fc_missing = [k for k in missing if not k.startswith("fc.")]
+            if non_fc_missing:
+                raise RuntimeError(f"Missing non-fc keys during ImageNet ResNet-50 transfer: {non_fc_missing}")
 
         def forward(self, x):
             return self.base(x)
+
+    def load_resnet_from_checkpoint(weights_path: str, device=None):
+        """Load 2-class, 3-class, or 4-class FP16/FP32 ResNet-50 checkpoint automatically."""
+        try:
+            state_dict = torch.load(weights_path, map_location=device, weights_only=True)
+        except TypeError:
+            state_dict = torch.load(weights_path, map_location=device)
+        if isinstance(state_dict, dict) and "state_dict" in state_dict and isinstance(state_dict["state_dict"], dict):
+            state_dict = state_dict["state_dict"]
+        clean_sd = {
+            k: (v.float() if torch.is_tensor(v) and v.dtype == torch.float16 else v)
+            for k, v in state_dict.items()
+        }
+        fc_key = next(
+            (k for k in clean_sd.keys() if k.endswith("fc.1.weight") or k.endswith("fc.weight")),
+            None,
+        )
+        ckpt_classes = int(clean_sd[fc_key].shape[0]) if fc_key is not None else 2
+        model = RiceDiscolorationResNet50(num_classes=ckpt_classes, pretrained=False)
+        model.load_state_dict(clean_sd, strict=True)
+        if device is not None:
+            model = model.to(device)
+        return model.eval()
 else:
     class RiceDiscolorationResNet50:
         pass
+
+    def load_resnet_from_checkpoint(weights_path: str, device=None):
+        raise RuntimeError("PyTorch is required to load ResNet-50 checkpoints.")

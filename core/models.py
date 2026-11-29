@@ -135,9 +135,57 @@ class CloudInferenceResult(models.Model):
     reviewed_label = models.CharField(max_length=100, blank=True, default='', help_text="Optional technician-corrected diagnosis (Healthy, Bacterial Leaf Blight, White Head)")
     reviewed_by = models.CharField(max_length=255, blank=True, default='')
     reviewed_at = models.DateTimeField(null=True, blank=True)
+    resnet_4class_probabilities = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="4-class ResNet-50 crop probabilities (BLB, Healthy_Canopy, Dead_Lower_Leaves, Glare_Water_Soil)",
+    )
+    is_hard_negative = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="True when Stage-1/edge BLB triggers were rejected by Cloud Stage-2 ResNet",
+    )
 
     def __str__(self):
         return f"Cloud [{self.classification_label} - Severity: {self.severity_score:.1f}%]"
+
+
+class HardNegativeSample(models.Model):
+    """
+    Stores Stage-2 ResNet rejected false-positive crops (capped per image) or
+    edge-triggered false positives for active hard-negative flywheel retraining.
+    """
+    REJECTED_CLASS_CHOICES = [
+        ('Healthy_Canopy', 'Healthy Canopy'),
+        ('Dead_Lower_Leaves', 'Dead Lower Leaves'),
+        ('Glare_Water_Soil', 'Glare / Water / Soil'),
+    ]
+    SOURCE_CHOICES = [
+        ('stage2_crop', 'Stage-2 Rejected Crop'),
+        ('edge_false_positive', 'Edge False Positive Full Frame'),
+    ]
+
+    image = models.ForeignKey(ImageCapture, on_delete=models.CASCADE, related_name='hard_negatives')
+    flight = models.ForeignKey(DroneFlight, on_delete=models.CASCADE, related_name='hard_negatives')
+    crop_file = models.ImageField(upload_to='hard_negatives/%Y/%m/%d/')
+    resnet_class = models.CharField(max_length=40, choices=REJECTED_CLASS_CHOICES, db_index=True)
+    resnet_confidence = models.FloatField(default=0.0)
+    yolo_confidence = models.FloatField(default=0.0)
+    bounding_box = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Original pixel bounding box [x1, y1, x2, y2]",
+    )
+    source_trigger = models.CharField(max_length=32, choices=SOURCE_CHOICES, default='stage2_crop')
+    exported = models.BooleanField(default=False, db_index=True)
+    exported_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"HardNegative #{self.id} [{self.resnet_class} ({self.resnet_confidence * 100:.1f}%)]"
 
 
 class AnalyticsReport(models.Model):

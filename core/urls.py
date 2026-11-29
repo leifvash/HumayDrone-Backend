@@ -9,6 +9,8 @@ from .views import (
     ImageRetryInferenceView,
     ImageReviewView,
     FlightAnalyticsReportView,
+    HardNegativeListView,
+    HardNegativeExportView,
 )
 
 router = DefaultRouter()
@@ -23,6 +25,8 @@ urlpatterns = [
     path('images/<int:image_id>/retry/', ImageRetryInferenceView.as_view(), name='image-retry'),
     path('images/<int:image_id>/review/', ImageReviewView.as_view(), name='image-review'),
     path('flights/<int:flight_id>/report/', FlightAnalyticsReportView.as_view(), name='flight-report'),
+    path('hard-negatives/', HardNegativeListView.as_view(), name='hard-negative-list'),
+    path('hard-negatives/export/', HardNegativeExportView.as_view(), name='hard-negative-export'),
 ]
 
 
