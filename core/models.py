@@ -145,6 +145,16 @@ class CloudInferenceResult(models.Model):
         db_index=True,
         help_text="True when Stage-1/edge BLB triggers were rejected by Cloud Stage-2 ResNet",
     )
+    lesion_annotations = models.JSONField(
+        default=list,
+        blank=True,
+        help_text=(
+            "Technician-traced BLB lesion polygons in normalized image coordinates: "
+            '[{"label": "BLB_Lesion", "points": [[x, y], ...]}] with 0 <= x, y <= 1'
+        ),
+    )
+    annotated_by = models.CharField(max_length=255, blank=True, default='')
+    annotated_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return f"Cloud [{self.classification_label} - Severity: {self.severity_score:.1f}%]"

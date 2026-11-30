@@ -63,6 +63,7 @@ class CloudInferenceResultSerializer(serializers.ModelSerializer):
             'review_status', 'review_notes', 'reviewed_label',
             'reviewed_by', 'reviewed_at',
             'resnet_4class_probabilities', 'is_hard_negative',
+            'lesion_annotations', 'annotated_by', 'annotated_at',
         ]
 
 

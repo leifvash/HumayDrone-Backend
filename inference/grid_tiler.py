@@ -56,6 +56,18 @@ def get_grid_max_unet_tiles() -> int:
     return _parse_int_env("GRID_MAX_UNET_TILES", default=20, min_val=1)
 
 
+def get_grid_unet_subdivide() -> int:
+    """
+    Returns how many sub-crops per side each confirmed tile is split into before the
+    Stage-3 U-Net (default 2 -> 2x2 sub-crops of 256 px for a 512 px tile, clamped [1, 4]).
+
+    The U-Net was trained on ~320 px drone slices / 384 px crops; feeding a whole 512 px
+    tile resized to 384 shrinks lesions ~1.6x and the model misses them. Subdividing
+    restores the training-time pixel scale.
+    """
+    return _parse_int_env("GRID_UNET_SUBDIVIDE", default=2, min_val=1, max_val=4)
+
+
 def generate_grid_tiles(
     width: int,
     height: int,

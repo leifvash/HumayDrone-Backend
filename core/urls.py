@@ -11,6 +11,7 @@ from .views import (
     FlightAnalyticsReportView,
     HardNegativeListView,
     HardNegativeExportView,
+    AnnotationExportView,
 )
 
 router = DefaultRouter()
@@ -27,6 +28,7 @@ urlpatterns = [
     path('flights/<int:flight_id>/report/', FlightAnalyticsReportView.as_view(), name='flight-report'),
     path('hard-negatives/', HardNegativeListView.as_view(), name='hard-negative-list'),
     path('hard-negatives/export/', HardNegativeExportView.as_view(), name='hard-negative-export'),
+    path('annotations/export/', AnnotationExportView.as_view(), name='annotation-export'),
 ]
 
 

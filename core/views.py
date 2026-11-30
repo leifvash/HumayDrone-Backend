@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import uuid
@@ -403,6 +404,53 @@ def _normalize_review_label(raw_label: str):
     if not cleaned:
         return ""
     return _VALID_DIAGNOSTIC_LABELS.get(cleaned.lower())
+
+
+MAX_LESION_POLYGONS = 50
+MIN_POLYGON_POINTS = 3
+MAX_POLYGON_POINTS = 500
+
+
+def _validate_lesion_annotations(raw):
+    """
+    Validates technician lesion polygons sent by the web annotator.
+    Expected: [{"label": "BLB_Lesion", "points": [[x, y], ...]}] with normalized 0..1 coords.
+    Returns (clean_polygons, error_message).
+    """
+    import math
+
+    if raw is None:
+        return [], None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None, "lesion_annotations must be a JSON list of polygons."
+    if not isinstance(raw, list):
+        return None, "lesion_annotations must be a list of polygons."
+    if len(raw) > MAX_LESION_POLYGONS:
+        return None, f"Too many lesion polygons (max {MAX_LESION_POLYGONS})."
+
+    clean = []
+    for idx, poly in enumerate(raw):
+        points = poly.get('points') if isinstance(poly, dict) else None
+        if not isinstance(points, list) or not (MIN_POLYGON_POINTS <= len(points) <= MAX_POLYGON_POINTS):
+            return None, (
+                f"Polygon #{idx + 1} needs {MIN_POLYGON_POINTS}-{MAX_POLYGON_POINTS} points."
+            )
+        clean_points = []
+        for pt in points:
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                return None, f"Polygon #{idx + 1} has a malformed point."
+            try:
+                x, y = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError):
+                return None, f"Polygon #{idx + 1} has a non-numeric point."
+            if not (math.isfinite(x) and math.isfinite(y)) or not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                return None, f"Polygon #{idx + 1} has a point outside the image (coords must be 0..1)."
+            clean_points.append([round(x, 6), round(y, 6)])
+        clean.append({'label': 'BLB_Lesion', 'points': clean_points})
+    return clean, None
 
 
 def _extract_dji_metadata_from_path(file_path: str):
@@ -859,15 +907,29 @@ class ImageReviewView(APIView):
                 )
             cloud_result.reviewed_label = norm_lbl
 
-        cloud_result.reviewed_by = verified_user.display_identity
-        cloud_result.reviewed_at = timezone.now()
-        cloud_result.save(update_fields=[
+        update_fields = [
             'review_status',
             'review_notes',
             'reviewed_label',
             'reviewed_by',
             'reviewed_at',
-        ])
+        ]
+        now = timezone.now()
+        if 'lesion_annotations' in request.data:
+            polygons, ann_err = _validate_lesion_annotations(request.data.get('lesion_annotations'))
+            if ann_err:
+                return Response({"error": ann_err}, status=status.HTTP_400_BAD_REQUEST)
+            cloud_result.lesion_annotations = polygons
+            cloud_result.annotated_by = verified_user.display_identity if polygons else ''
+            cloud_result.annotated_at = now if polygons else None
+            # Traced lesions are positive ground truth unless the technician said otherwise.
+            if polygons and 'reviewed_label' not in request.data:
+                cloud_result.reviewed_label = 'Bacterial Leaf Blight'
+            update_fields += ['lesion_annotations', 'annotated_by', 'annotated_at']
+
+        cloud_result.reviewed_by = verified_user.display_identity
+        cloud_result.reviewed_at = now
+        cloud_result.save(update_fields=update_fields)
 
         if hasattr(image.flight, 'report'):
             _compute_and_store_flight_report(image.flight)
@@ -1058,6 +1120,100 @@ class HardNegativeExportView(APIView):
                 spool,
                 as_attachment=True,
                 filename=f"humaydrone_hard_negatives_{stamp}.zip",
+                content_type='application/zip',
+            )
+        except Exception:
+            spool.close()
+            raise
+
+
+class AnnotationExportView(APIView):
+    """
+    Exports technician lesion polygons as a COCO instance-segmentation dataset ZIP:
+      images/img_<id>.jpg + annotations_coco.json (category `BLB_Lesion`).
+    COCO imports into CVAT / Roboflow / Ultralytics, and converts to U-Net masks,
+    YOLO boxes, or ResNet tile labels for retraining.
+    Requires a valid Supabase Bearer JWT. Optional `flight_id` and `limit` query params.
+    """
+    def get(self, request, *args, **kwargs):
+        from PIL import Image as PILImage
+        from .annotations import COCO_CATEGORY_ID, COCO_CATEGORY_NAME, coco_annotations_for_capture
+
+        verified_user, auth_err = verify_supabase_bearer_token(request)
+        if verified_user is None:
+            return Response({"error": auth_err}, status=status.HTTP_401_UNAUTHORIZED)
+
+        limit = _parse_int_query(request.query_params.get('limit'), default=200, min_val=1, max_val=1000)
+        qs = (
+            CloudInferenceResult.objects.select_related('image', 'image__flight')
+            .exclude(lesion_annotations=[])
+            .order_by('-annotated_at', '-id')
+        )
+        flight_id = request.query_params.get('flight_id')
+        if flight_id:
+            try:
+                qs = qs.filter(image__flight_id=int(flight_id))
+            except (ValueError, TypeError):
+                pass
+
+        now = timezone.now()
+        stamp = now.strftime('%Y%m%d_%H%M%S')
+        spool = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode='w+b')
+        try:
+            coco_images, coco_anns = [], []
+            next_ann_id = 1
+            with zipfile.ZipFile(spool, mode='w', compression=zipfile.ZIP_DEFLATED) as zf:
+                for cloud in qs[:limit]:
+                    img = cloud.image
+                    if not cloud.lesion_annotations or not img.file or not getattr(img.file, 'name', None):
+                        continue
+                    try:
+                        with img.file.open('rb') as f:
+                            raw_bytes = f.read()
+                        with PILImage.open(io.BytesIO(raw_bytes)) as pil:
+                            width, height = pil.size
+                    except Exception:
+                        continue
+
+                    file_name = f"images/img_{img.id}.jpg"
+                    zf.writestr(file_name, raw_bytes)
+                    coco_images.append({
+                        "id": img.id,
+                        "file_name": file_name,
+                        "width": width,
+                        "height": height,
+                        "flight_id": img.flight_id,
+                        "latitude": img.latitude,
+                        "longitude": img.longitude,
+                        "altitude": img.altitude,
+                        "cloud_label": cloud.classification_label,
+                        "reviewed_label": cloud.reviewed_label,
+                        "review_status": cloud.review_status,
+                        "annotated_by": cloud.annotated_by,
+                        "annotated_at": cloud.annotated_at.isoformat() if cloud.annotated_at else None,
+                    })
+                    anns = coco_annotations_for_capture(
+                        cloud.lesion_annotations, width, height, img.id, next_ann_id
+                    )
+                    next_ann_id += len(anns)
+                    coco_anns.extend(anns)
+
+                coco = {
+                    "info": {
+                        "description": "HumayDrone technician-traced BLB lesions",
+                        "date_created": now.isoformat(),
+                    },
+                    "categories": [{"id": COCO_CATEGORY_ID, "name": COCO_CATEGORY_NAME, "supercategory": "disease"}],
+                    "images": coco_images,
+                    "annotations": coco_anns,
+                }
+                zf.writestr('annotations_coco.json', json.dumps(coco, indent=2))
+
+            spool.seek(0)
+            return FileResponse(
+                spool,
+                as_attachment=True,
+                filename=f"humaydrone_lesion_annotations_{stamp}.zip",
                 content_type='application/zip',
             )
         except Exception:

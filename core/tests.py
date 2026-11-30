@@ -539,3 +539,165 @@ class HumayDroneBackendTestCase(TestCase):
 
 
 
+class EvaluateReviewsCommandTests(TestCase):
+    """Held-out evaluation command: technician review -> precision/recall/F1."""
+
+    def _capture(self, flight, lat, lon, cloud_label, review_status="PENDING",
+                 reviewed_label="", edge_label=None, status="COMPLETED"):
+        from .models import EdgeInferenceResult
+        img = ImageCapture.objects.create(flight=flight, latitude=lat, longitude=lon, file="captures/x.jpg")
+        CloudInferenceResult.objects.create(
+            image=img, status=status, classification_label=cloud_label, confidence_score=0.9,
+            review_status=review_status, reviewed_label=reviewed_label,
+        )
+        if edge_label:
+            EdgeInferenceResult.objects.create(image=img, classification_label=edge_label, confidence_score=0.5)
+        return img
+
+    def test_metrics_ground_truth_rules_and_spot_recall(self):
+        import tempfile
+        from django.core.management import call_command
+
+        flight = DroneFlight.objects.create(title="Held-out BLB plot")
+        other = DroneFlight.objects.create(title="Excluded flight")
+        # TP: cloud BLB, verified
+        self._capture(flight, 8.5000, 124.5000, "Bacterial Leaf Blight", "VERIFIED", edge_label="Bacterial Leaf Blight")
+        # FP: cloud BLB, rejected as false alarm -> truth Healthy
+        self._capture(flight, 8.5010, 124.5010, "Bacterial Leaf Blight", "REJECTED",
+                      edge_label="YOLOv8sCandidate (EffNet:Healthy)")
+        # FN: cloud Healthy, technician override to BLB
+        self._capture(flight, 8.5020, 124.5020, "Healthy", "VERIFIED", reviewed_label="Bacterial Leaf Blight")
+        # TN: cloud Healthy, verified
+        self._capture(flight, 8.5030, 124.5030, "Healthy", "VERIFIED")
+        # Excluded: pending review, needs inspection, failed cloud run, other flight
+        self._capture(flight, 8.5040, 124.5040, "Bacterial Leaf Blight", "PENDING")
+        self._capture(flight, 8.5050, 124.5050, "Healthy", "NEEDS_INSPECTION")
+        self._capture(flight, 8.5060, 124.5060, "Bacterial Leaf Blight", "VERIFIED", status="FAILED")
+        self._capture(other, 8.6000, 124.6000, "Bacterial Leaf Blight", "VERIFIED")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spots = os.path.join(tmp, "spots.csv")
+            with open(spots, "w", encoding="utf-8") as fh:
+                fh.write("lat,lon,note\n8.50001,124.50001,near TP\n8.5100,124.5100,missed\n")
+            rows_csv = os.path.join(tmp, "rows.csv")
+            out = io.StringIO()
+            call_command("evaluate_reviews", "--flight", str(flight.id), "--spots", spots,
+                         "--radius", "3", "--csv", rows_csv, stdout=out)
+            text = out.getvalue()
+            with open(rows_csv, encoding="utf-8") as fh:
+                csv_lines = fh.read().strip().splitlines()
+
+        self.assertIn("Evaluated captures: 4", text)
+        self.assertIn("precision=0.500  recall=0.500  F1=0.500", text)
+        self.assertIn("unresolved reviews = {'pending': 1, 'needs_inspection': 1}", text)
+        self.assertIn("no completed cloud result = 1", text)
+        self.assertIn("Edge on-device verdict", text)
+        self.assertIn("detected 1/2", text)
+        self.assertEqual(len(csv_lines), 5)  # header + 4 rows
+
+    def test_no_reviewed_captures_raises(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        flight = DroneFlight.objects.create(title="Unreviewed")
+        self._capture(flight, 8.5, 124.5, "Bacterial Leaf Blight", "PENDING")
+        with self.assertRaises(CommandError):
+            call_command("evaluate_reviews", "--flight", str(flight.id), stdout=io.StringIO())
+
+
+class LesionAnnotationTests(TestCase):
+    """Technician 'Edit with changes' polygons: review PATCH validation, serializer, COCO export."""
+
+    def setUp(self):
+        import tempfile
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from core.auth import AuthenticatedSupabaseUser
+
+        self._media = tempfile.mkdtemp()
+        self._settings = override_settings(MEDIA_ROOT=self._media)
+        self._settings.enable()
+        self.addCleanup(self._settings.disable)
+        self.addCleanup(lambda: __import__('shutil').rmtree(self._media, ignore_errors=True))
+
+        self.client = APIClient()
+        self.user = AuthenticatedSupabaseUser(user_id="tech-9", email="tech9@humaydrone.test", role="authenticated")
+        self.flight = DroneFlight.objects.create(title="Annotation flight")
+        buf = io.BytesIO()
+        Image.new('RGB', (400, 200), color=(40, 140, 40)).save(buf, 'jpeg')
+        self.img = ImageCapture.objects.create(
+            flight=self.flight, latitude=8.5, longitude=124.5,
+            file=SimpleUploadedFile('cap.jpg', buf.getvalue(), content_type='image/jpeg'),
+        )
+        CloudInferenceResult.objects.create(image=self.img, status='COMPLETED', classification_label='Healthy')
+
+    def _patch(self, payload, user=True):
+        from unittest.mock import patch
+        ret = (self.user, None) if user else (None, "Missing bearer token")
+        with patch("core.views.verify_supabase_bearer_token", return_value=ret):
+            return self.client.patch(f'/api/images/{self.img.id}/review/', payload, format='json')
+
+    def test_annotations_saved_and_default_to_blb_ground_truth(self):
+        poly = {"label": "BLB_Lesion", "points": [[0.1, 0.1], [0.5, 0.1], [0.5, 0.5]]}
+        r = self._patch({"review_status": "VERIFIED", "lesion_annotations": [poly]})
+        self.assertEqual(r.status_code, 200, r.content)
+        cloud = r.json()["image"]["cloud_result"]
+        self.assertEqual(cloud["reviewed_label"], "Bacterial Leaf Blight")
+        self.assertEqual(cloud["lesion_annotations"][0]["points"], poly["points"])
+        self.assertEqual(cloud["annotated_by"], "tech9@humaydrone.test")
+        self.assertIsNotNone(cloud["annotated_at"])
+
+    def test_invalid_annotations_rejected(self):
+        bad = [
+            [{"points": [[0.1, 0.1], [0.2, 0.2]]}],                  # too few points
+            [{"points": [[0.1, 0.1], [1.4, 0.2], [0.3, 0.3]]}],      # outside image
+            [{"points": [[0.1, "x"], [0.2, 0.2], [0.3, 0.3]]}],      # non-numeric
+            "not-a-list",
+        ]
+        for payload in bad:
+            r = self._patch({"lesion_annotations": payload})
+            self.assertEqual(r.status_code, 400, payload)
+        r = self._patch({"lesion_annotations": []}, user=False)
+        self.assertEqual(r.status_code, 401)
+
+    def test_coco_export_zip(self):
+        import json as _json
+        import zipfile as _zipfile
+        from unittest.mock import patch
+
+        self._patch({"lesion_annotations": [
+            {"points": [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]},
+        ]})
+        with patch("core.views.verify_supabase_bearer_token", return_value=(self.user, None)):
+            r = self.client.get(f'/api/annotations/export/?flight_id={self.flight.id}')
+        self.assertEqual(r.status_code, 200)
+        zf = _zipfile.ZipFile(io.BytesIO(b"".join(r.streaming_content)))
+        self.assertIn(f"images/img_{self.img.id}.jpg", zf.namelist())
+        coco = _json.loads(zf.read("annotations_coco.json"))
+        self.assertEqual(coco["images"][0]["width"], 400)
+        self.assertEqual(coco["images"][0]["height"], 200)
+        ann = coco["annotations"][0]
+        self.assertEqual(ann["category_id"], 1)
+        self.assertEqual(ann["bbox"], [0.0, 0.0, 199.5, 199.0])
+        self.assertAlmostEqual(ann["area"], 199.5 * 199.0, places=1)
+
+        with patch("core.views.verify_supabase_bearer_token", return_value=(None, "nope")):
+            self.assertEqual(self.client.get('/api/annotations/export/').status_code, 401)
+
+
+class AnnotationMaskHelperTests(TestCase):
+    def test_rasterize_and_iou(self):
+        import numpy as np
+        from core.annotations import iou_and_dice, rasterize_polygons
+
+        mask = rasterize_polygons([{"points": [[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]]}], 101, 101)
+        self.assertEqual(mask.shape, (101, 101))
+        self.assertEqual(int(mask[:50].sum()), 101 * 50)
+        self.assertEqual(int(mask[52:].sum()), 0)
+
+        pred = np.zeros((10, 10), dtype=np.uint8); pred[:, :5] = 1
+        truth = np.zeros((10, 10), dtype=np.uint8); truth[:, :]= 1
+        iou, dice, inter, p_n, t_n = iou_and_dice(pred, truth)
+        self.assertAlmostEqual(iou, 0.5)
+        self.assertAlmostEqual(dice, 2 * 50 / 150)
+        self.assertEqual((inter, p_n, t_n), (50, 50, 100))
