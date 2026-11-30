@@ -927,6 +927,32 @@ class ImageReviewView(APIView):
                 cloud_result.reviewed_label = 'Bacterial Leaf Blight'
             update_fields += ['lesion_annotations', 'annotated_by', 'annotated_at']
 
+        # Keep ground truth self-consistent for evaluation and retraining exports:
+        #  * REJECTED means "false alarm" -> the capture is Healthy.
+        #  * A Healthy capture cannot carry BLB lesion outlines.
+        polygons_sent = bool(request.data.get('lesion_annotations')) if 'lesion_annotations' in request.data else False
+        if cloud_result.review_status == 'REJECTED':
+            if polygons_sent:
+                return Response(
+                    {"error": "A rejected (false alarm) capture cannot have BLB lesion outlines."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            cloud_result.reviewed_label = 'Healthy'
+        cleared_annotations = 0
+        if cloud_result.reviewed_label == 'Healthy' and cloud_result.lesion_annotations:
+            if polygons_sent:
+                return Response(
+                    {"error": "BLB lesion outlines require the label 'Bacterial Leaf Blight', not 'Healthy'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            cleared_annotations = len(cloud_result.lesion_annotations)
+            cloud_result.lesion_annotations = []
+            cloud_result.annotated_by = ''
+            cloud_result.annotated_at = None
+            for field in ('lesion_annotations', 'annotated_by', 'annotated_at'):
+                if field not in update_fields:
+                    update_fields.append(field)
+
         cloud_result.reviewed_by = verified_user.display_identity
         cloud_result.reviewed_at = now
         cloud_result.save(update_fields=update_fields)
@@ -938,6 +964,7 @@ class ImageReviewView(APIView):
         return Response({
             "message": "Detection review updated",
             "image": ImageCaptureSerializer(image).data,
+            "cleared_lesion_annotations": cleared_annotations,
         }, status=status.HTTP_200_OK)
 
 
@@ -1025,6 +1052,49 @@ class HardNegativeListView(APIView):
         )
 
 
+def _make_hard_negative_annotation_filter(samples):
+    """
+    Returns `overlaps(sample) -> bool`: True when a hard-negative crop overlaps a
+    technician-traced BLB lesion on the same capture (or when that cannot be verified),
+    so contradictory "not BLB" crops never reach the retraining export.
+    Only captures that actually carry annotations are opened, once each.
+    """
+    from PIL import Image as PILImage
+    from .annotations import box_overlaps_mask, rasterize_polygons
+
+    image_ids = {s.image_id for s in samples}
+    annotated = {
+        c.image_id: c.lesion_annotations
+        for c in CloudInferenceResult.objects.filter(image_id__in=image_ids)
+        .exclude(lesion_annotations=[])
+        .only('image_id', 'lesion_annotations')
+    }
+    mask_cache = {}
+
+    def _mask_for(sample):
+        if sample.image_id not in mask_cache:
+            mask = None
+            try:
+                with sample.image.file.open('rb') as f:
+                    with PILImage.open(f) as pil:
+                        width, height = pil.size
+                mask = rasterize_polygons(annotated[sample.image_id], width, height)
+            except Exception:
+                mask = None  # unreadable capture -> treat as overlapping (conservative)
+            mask_cache[sample.image_id] = mask
+        return mask_cache[sample.image_id]
+
+    def overlaps(sample) -> bool:
+        if sample.image_id not in annotated:
+            return False
+        mask = _mask_for(sample)
+        if mask is None:
+            return True
+        return box_overlaps_mask(mask, sample.bounding_box)
+
+    return overlaps
+
+
 class HardNegativeExportView(APIView):
     """
     Streams a memory-bounded SpooledTemporaryFile ZIP archive of hard-negative crops
@@ -1053,12 +1123,14 @@ class HardNegativeExportView(APIView):
         samples = list(qs[:limit])
         now = timezone.now()
         stamp = now.strftime('%Y%m%d_%H%M%S')
+        overlaps_annotation = _make_hard_negative_annotation_filter(samples)
 
         # Spill to disk once archive exceeds 10 MB so Render workers never OOM
         spool = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode='w+b')
         try:
             manifest_samples = []
             exported_ids = []
+            skipped_overlap_ids = []
             counts_by_class = {
                 'Healthy_Canopy': 0,
                 'Dead_Lower_Leaves': 0,
@@ -1068,6 +1140,10 @@ class HardNegativeExportView(APIView):
             with zipfile.ZipFile(spool, mode='w', compression=zipfile.ZIP_DEFLATED) as zf:
                 for sample in samples:
                     if not sample.crop_file or not getattr(sample.crop_file, 'name', None):
+                        continue
+                    # Never export a "not BLB" crop that a technician outlined as BLB.
+                    if overlaps_annotation(sample):
+                        skipped_overlap_ids.append(sample.id)
                         continue
                     try:
                         with sample.crop_file.open('rb') as f:
@@ -1106,6 +1182,8 @@ class HardNegativeExportView(APIView):
                     'limit': limit,
                     'counts_by_class': counts_by_class,
                     'samples': manifest_samples,
+                    'skipped_overlapping_annotations': len(skipped_overlap_ids),
+                    'skipped_sample_ids': skipped_overlap_ids,
                 }
                 zf.writestr('manifest.json', json.dumps(manifest, indent=2))
 

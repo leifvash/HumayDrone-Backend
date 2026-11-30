@@ -685,6 +685,86 @@ class LesionAnnotationTests(TestCase):
             self.assertEqual(self.client.get('/api/annotations/export/').status_code, 401)
 
 
+class AnnotationConsistencyTests(LesionAnnotationTests):
+    """Reject / Healthy reviews must not leave BLB outlines behind; HN export skips overlaps."""
+
+    POLY = [{"points": [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]]}]  # top-left quarter
+
+    def test_reject_after_annotation_clears_outlines_and_sets_healthy(self):
+        self.assertEqual(self._patch({"review_status": "VERIFIED", "lesion_annotations": self.POLY}).status_code, 200)
+        # Web form re-sends the remembered BLB label with the reject; backend must still win.
+        r = self._patch({"review_status": "REJECTED", "reviewed_label": "Bacterial Leaf Blight"})
+        self.assertEqual(r.status_code, 200, r.content)
+        body = r.json()
+        cloud = body["image"]["cloud_result"]
+        self.assertEqual(cloud["review_status"], "REJECTED")
+        self.assertEqual(cloud["reviewed_label"], "Healthy")
+        self.assertEqual(cloud["lesion_annotations"], [])
+        self.assertEqual(cloud["annotated_by"], "")
+        self.assertIsNone(cloud["annotated_at"])
+        self.assertEqual(body["cleared_lesion_annotations"], 1)
+
+    def test_healthy_override_clears_outlines(self):
+        self._patch({"review_status": "VERIFIED", "lesion_annotations": self.POLY})
+        r = self._patch({"review_status": "VERIFIED", "reviewed_label": "Healthy"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["image"]["cloud_result"]["lesion_annotations"], [])
+
+    def test_confirm_and_inspect_keep_outlines(self):
+        self._patch({"review_status": "VERIFIED", "lesion_annotations": self.POLY})
+        for st in ("NEEDS_INSPECTION", "VERIFIED"):
+            r = self._patch({"review_status": st, "reviewed_label": "Bacterial Leaf Blight"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(len(r.json()["image"]["cloud_result"]["lesion_annotations"]), 1)
+
+    def test_contradictory_requests_rejected(self):
+        r = self._patch({"review_status": "REJECTED", "lesion_annotations": self.POLY})
+        self.assertEqual(r.status_code, 400)
+        r = self._patch({"review_status": "VERIFIED", "reviewed_label": "Healthy", "lesion_annotations": self.POLY})
+        self.assertEqual(r.status_code, 400)
+
+    def test_hard_negative_export_skips_crops_overlapping_outlines(self):
+        import json as _json
+        import zipfile as _zipfile
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import HardNegativeSample
+
+        self._patch({"review_status": "VERIFIED", "lesion_annotations": self.POLY})  # 400x200 image, lesion at x<200,y<100
+
+        def _crop():
+            buf = io.BytesIO()
+            Image.new('RGB', (16, 16), color=(120, 120, 120)).save(buf, 'jpeg')
+            return SimpleUploadedFile('c.jpg', buf.getvalue(), content_type='image/jpeg')
+
+        def _hn(image, box, trigger='stage2_crop'):
+            return HardNegativeSample.objects.create(
+                image=image, flight=self.flight, crop_file=_crop(), resnet_class='Dead_Lower_Leaves',
+                bounding_box=box, source_trigger=trigger,
+            )
+
+        overlap = _hn(self.img, [150, 50, 250, 150])         # touches the traced lesion
+        clear = _hn(self.img, [300, 120, 390, 190])           # far from it
+        whole = _hn(self.img, [], trigger='edge_false_positive')  # whole frame of an annotated capture
+        buf = io.BytesIO()
+        Image.new('RGB', (400, 200), color=(40, 140, 40)).save(buf, 'jpeg')
+        other_img = ImageCapture.objects.create(
+            flight=self.flight, latitude=8.5, longitude=124.5,
+            file=SimpleUploadedFile('other.jpg', buf.getvalue(), content_type='image/jpeg'),
+        )
+        other = _hn(other_img, [])                            # unannotated capture -> kept
+
+        r = self.client.get('/api/hard-negatives/export/?limit=50')
+        self.assertEqual(r.status_code, 200)
+        zf = _zipfile.ZipFile(io.BytesIO(b"".join(r.streaming_content)))
+        manifest = _json.loads(zf.read("manifest.json"))
+        exported = {s["id"] for s in manifest["samples"]}
+        self.assertEqual(exported, {clear.id, other.id})
+        self.assertEqual(sorted(manifest["skipped_sample_ids"]), sorted([overlap.id, whole.id]))
+        self.assertEqual(manifest["skipped_overlapping_annotations"], 2)
+        overlap.refresh_from_db()
+        self.assertFalse(overlap.exported)
+
+
 class AnnotationMaskHelperTests(TestCase):
     def test_rasterize_and_iou(self):
         import numpy as np

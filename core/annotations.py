@@ -50,6 +50,30 @@ def rasterize_polygons(polygons: List[Dict], width: int, height: int) -> np.ndar
     return mask
 
 
+def box_overlaps_mask(mask: np.ndarray, box) -> bool:
+    """
+    True when a pixel box [x1, y1, x2, y2] touches any annotated lesion pixel.
+    A missing/invalid box means "the whole frame" (e.g. edge false-positive negatives),
+    so any annotation on the image counts as an overlap.
+    """
+    if not mask.any():
+        return False
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return True
+    h, w = mask.shape[:2]
+    try:
+        ax, ay, bx, by = (float(v) for v in box)
+    except (TypeError, ValueError):
+        return True
+    x1 = int(max(0, min(w, np.floor(min(ax, bx)))))
+    x2 = int(max(0, min(w, np.ceil(max(ax, bx)))))
+    y1 = int(max(0, min(h, np.floor(min(ay, by)))))
+    y2 = int(max(0, min(h, np.ceil(max(ay, by)))))
+    if x2 <= x1 or y2 <= y1:
+        return False
+    return bool(mask[y1:y2, x1:x2].any())
+
+
 def iou_and_dice(pred: np.ndarray, truth: np.ndarray) -> Tuple[float, float, int, int, int]:
     """Returns (iou, dice, intersection, pred_pixels, truth_pixels) for binary masks."""
     p = pred.astype(bool)
