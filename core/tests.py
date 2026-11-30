@@ -1,4 +1,5 @@
 import io
+import os
 from PIL import Image
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -23,6 +24,16 @@ class HumayDroneBackendTestCase(TestCase):
         file.seek(0)
         return file
 
+    def _load_blight_fixture_image(self):
+        fixture_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '..', 'inference', 'test_fixtures', 'demo_blight.jpg')
+        )
+        with open(fixture_path, 'rb') as f:
+            file = io.BytesIO(f.read())
+        file.name = 'demo_blight.jpg'
+        file.seek(0)
+        return file
+
     def test_create_flight(self):
         response = self.client.post('/api/flights/', {
             "title": "Grid Flight 50x50",
@@ -33,7 +44,7 @@ class HumayDroneBackendTestCase(TestCase):
 
     @override_settings(CELERY_TASK_ALWAYS_EAGER=True)
     def test_image_upload_and_async_inference(self):
-        test_img = self._generate_test_image()
+        test_img = self._load_blight_fixture_image()
         payload = {
             'flight_id': self.flight.id,
             'latitude': 8.45431,

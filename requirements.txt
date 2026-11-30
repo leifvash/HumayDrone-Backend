@@ -11,7 +11,6 @@ redis>=5.0.0
 numpy>=1.24.0
 pillow>=10.0.0
 opencv-python-headless>=4.8.0
-ai-edge-litert>=2.0.0
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch>=2.0.0
 torchvision>=0.15.0

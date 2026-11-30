@@ -26,12 +26,6 @@ def __getattr__(name):
     if name == "load_resnet_from_checkpoint":
         from .resnet import load_resnet_from_checkpoint
         return load_resnet_from_checkpoint
-    if name == "YoloV8TFLiteDetector":
-        from .yolo_tflite import YoloV8TFLiteDetector
-        return YoloV8TFLiteDetector
-    if name == "DetectionResult":
-        from .yolo_tflite import DetectionResult
-        return DetectionResult
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
@@ -44,6 +38,4 @@ __all__ = [
     "RESNET_4_CLASSES",
     "RESNET_2_CLASSES",
     "load_resnet_from_checkpoint",
-    "YoloV8TFLiteDetector",
-    "DetectionResult",
 ]

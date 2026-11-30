@@ -58,8 +58,9 @@ def _save_hard_negative_samples(
         for idx, crop_meta in enumerate(ranked):
             raw_cls = str(crop_meta.get('resnet_class') or 'Healthy_Canopy')
             resnet_class = raw_cls if raw_cls in VALID_HARD_NEGATIVE_CLASSES else 'Healthy_Canopy'
+            pad_ratio = 0.0 if crop_meta.get('source') == 'grid_tile' else 0.15
             bounds = CloudInferencePipeline._crop_box_padded(
-                height, width, crop_meta.get('box'), pad_ratio=0.15, min_size=16
+                height, width, crop_meta.get('box'), pad_ratio=pad_ratio, min_size=16
             )
             if bounds is None:
                 continue
@@ -113,10 +114,10 @@ def _save_hard_negative_samples(
 @shared_task(bind=True, max_retries=3)
 def process_cloud_inference_task(self, image_id: int, edge_data: list = None):
     """
-    Celery background worker task for running heavy multi-model inference:
-    - YOLOv8 candidate detection (yolov8n_rice.tflite)
-    - ResNet-50 4-class verification & hard-negative rejection capture
-    - U-Net canopy discoloration segmentation & % calculation
+    Celery background worker task for running multi-model cloud inference:
+    - Direct 512x512 Grid Tiler (Stage 1)
+    - Batched ResNet-50 4-class verification & hard-negative rejection capture (Stage 2)
+    - 3-class U-Net canopy discoloration segmentation & severity calculation (Stage 3)
     - Chemical/Cultural treatment recommendations
     """
     try:
@@ -177,7 +178,7 @@ def process_cloud_inference_task(self, image_id: int, edge_data: list = None):
             except Exception as hn_exc:
                 logger.warning(f"Hard-negative save skipped for Image #{image_id}: {hn_exc}")
 
-        # Populate or refresh EdgeInferenceResult from yolov8n_rice.tflite + lesion segmentation
+        # Populate or refresh cloud-synthesized EdgeInferenceResult from Stage-2 grid detections
         yolo_dets = inference_out.get('yolo_detections') or []
         norm_boxes = inference_out.get('normalized_boxes') or []
         boxes = (
@@ -192,19 +193,22 @@ def process_cloud_inference_task(self, image_id: int, edge_data: list = None):
         if existing_edge is None:
             EdgeInferenceResult.objects.create(
                 image=image_record,
-                model_used='yolov8n_rice.tflite',
+                model_used='grid_resnet50_4class',
                 bounding_boxes=boxes,
                 classification_label=top_label or 'Healthy',
                 confidence_score=top_conf,
             )
         elif (
-            existing_edge.model_used == 'yolov8n_rice.tflite'
+            existing_edge.model_used in ('grid_resnet50_4class', 'yolov8n_rice.tflite')
             or edge_data is None
         ):
+            existing_edge.model_used = 'grid_resnet50_4class'
             existing_edge.bounding_boxes = boxes
             existing_edge.classification_label = top_label or 'Healthy'
             existing_edge.confidence_score = top_conf
-            existing_edge.save(update_fields=['bounding_boxes', 'classification_label', 'confidence_score'])
+            existing_edge.save(
+                update_fields=['model_used', 'bounding_boxes', 'classification_label', 'confidence_score']
+            )
         else:
             updated_edge_fields = []
             if not existing_edge.bounding_boxes and boxes:

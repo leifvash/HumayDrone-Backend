@@ -657,7 +657,7 @@ class ImageRetryInferenceView(APIView):
         _refine_image_metadata_from_storage(image, update_coords=False)
         edge = getattr(image, 'edge_result', None)
         edge_data = []
-        if edge and edge.model_used != 'yolov8n_rice.tflite':
+        if edge and edge.model_used not in ('yolov8n_rice.tflite', 'grid_resnet50_4class'):
             edge_data = [{
                 "label": edge.classification_label,
                 "confidence": edge.confidence_score,

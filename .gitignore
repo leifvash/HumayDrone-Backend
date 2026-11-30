@@ -6,3 +6,5 @@ media/captures/
 media/masks/
 *.log
 .env
+**/CLAUDE.md
+**/CLAUDE.local.md
